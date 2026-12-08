@@ -29,7 +29,15 @@ export function WorkspaceScreen({
 }: WorkspaceScreenProps) {
   const { chart, quality, dailyReconciliation, snapshots } = result;
   const lotSize = chart.lotSizeUnits;
-  const latestSnapshot = snapshots.length > 0 ? snapshots[snapshots.length - 1]! : null;
+  const activeContractSnapshots = snapshots.filter(
+    (s) =>
+      s.contract.symbol === chart.contractSymbol &&
+      s.contract.expiry === chart.expiry
+  );
+  const latestSnapshot =
+    activeContractSnapshots.length > 0
+      ? activeContractSnapshots[activeContractSnapshots.length - 1]!
+      : null;
 
   function fmtQty(units: number): string {
     if (unitMode === "lots") {
@@ -372,7 +380,7 @@ export function WorkspaceScreen({
               <div>
                 <h2 className="card-title">{chart.quoteHistoryTitle}</h2>
                 <p className="card-subtitle">
-                  Observed snapshots received ({snapshots.length} raw · {quality.repeatCount} duplicate)
+                  Observed snapshots for {chart.contractSymbol} {chart.expiry} ({activeContractSnapshots.length} raw · {quality.repeatCount} duplicate)
                 </p>
               </div>
             </div>
@@ -389,7 +397,7 @@ export function WorkspaceScreen({
                   </tr>
                 </thead>
                 <tbody>
-                  {[...snapshots].reverse().slice(0, 15).map((snap) => (
+                  {[...activeContractSnapshots].reverse().slice(0, 15).map((snap) => (
                     <tr key={snap.arrivalNumber}>
                       <td className="mono muted">{snap.arrivalNumber}</td>
                       <td className="mono">{formatIstTime(snap.exchangeTimeUtcMs)}</td>
