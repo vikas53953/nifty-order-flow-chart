@@ -61,7 +61,11 @@ export function PermissionsScreen({
       wording
     };
     onTryEnableSwitch(selectedSwitch, record);
-    if (!source.trim() || !recordedDateIso.trim() || !wording.trim()) {
+    if (selectedSwitch === "estimates") {
+      setFeedback(
+        `Blocked: "Estimated Footprint / Delta" stays OFF in Sprint 1 (observed values only, Decision D1).`
+      );
+    } else if (!source.trim() || !recordedDateIso.trim() || !wording.trim()) {
       setFeedback(
         `Blocked: "${SWITCH_DESCRIPTIONS[selectedSwitch].label}" stayed OFF because source, date, and wording are all required.`
       );

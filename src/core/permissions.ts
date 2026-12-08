@@ -95,6 +95,13 @@ export function createPermissionGate(
     switchId: PermissionSwitchId,
     record: PermissionRecord | null
   ): PermissionGateSnapshot {
+    if (switchId === "estimates") {
+      appendLog(
+        `Denied enabling switch "estimates": locked OFF in Sprint 1 (observed values only, Decision D1).`
+      );
+      return buildSnapshot();
+    }
+
     if (!isValidPermissionRecord(switchId, record)) {
       appendLog(
         `Denied enabling switch "${switchId}": missing source, recordedDateIso, or wording.`
