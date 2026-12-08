@@ -235,6 +235,11 @@ export function createOrderFlowEngine(options: EngineOptions): OrderFlowEngine {
 
       if (delta !== null) {
         activeBreakUnits += delta;
+      } else {
+        activeNotSeenUnits = snap.dayVolumeUnits;
+        activeBarUnits = 0;
+        activeEdgeUnits = 0;
+        activeBreakUnits = 0;
       }
       activeGapDurationMs += Math.max(
         0,
@@ -281,6 +286,10 @@ export function createOrderFlowEngine(options: EngineOptions): OrderFlowEngine {
         sideLabel: "unknown",
         priceLabel: "not_placed"
       });
+      activeNotSeenUnits = snap.dayVolumeUnits;
+      activeBarUnits = 0;
+      activeEdgeUnits = 0;
+      activeBreakUnits = 0;
       activeLastUtcMs = snap.exchangeTimeUtcMs;
       ensureBar(snap.exchangeTimeUtcMs, snap.lastPrice);
       startNewSegment(snap);
@@ -306,6 +315,10 @@ export function createOrderFlowEngine(options: EngineOptions): OrderFlowEngine {
         sideLabel: "unknown",
         priceLabel: "not_placed"
       });
+      activeNotSeenUnits = snap.dayVolumeUnits;
+      activeBarUnits = 0;
+      activeEdgeUnits = 0;
+      activeBreakUnits = 0;
       activeLastUtcMs = snap.exchangeTimeUtcMs;
       ensureBar(snap.exchangeTimeUtcMs, snap.lastPrice);
       startNewSegment(snap);
