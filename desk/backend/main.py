@@ -129,7 +129,16 @@ def _make_demo_cli_runner() -> Callable[..., Any]:
                 }
         else:
             low = prompt.lower()
-            if "26,000" in low or "26000" in low or "fade" in low or "wall" in low:
+            user_q_line = low.split("\n", 1)[0]
+            if "user question:" in user_q_line and ("brief" in user_q_line or "status" in user_q_line or "desk" in user_q_line):
+                payload = {
+                    "text": (
+                        "Desk brief: Nifty Bot is LONG above VWAP (25,928) with 8/10 heavyweights green, "
+                        "Macro Bot reports balanced VIX 13.8 (display-only), and Journal Coach shows Dec 9-11 benchmark +211.4 pts."
+                    ),
+                    "tool_calls": ["bot:nifty_bot", "bot:macro_bot", "mcp:journal_sql"],
+                }
+            elif "26,000" in low or "26000" in low or "fade" in low or "wall" in low:
                 payload = {
                     "text": (
                         "26,000 CE OI dropped -93,480 today — call writers are covering, not defending. "
@@ -570,7 +579,22 @@ def create_desk_server(
     default_jsonl_name = "demo_live_metrics_log.jsonl" if demo else "live_metrics_log.jsonl"
     resolved_db = db_path or os.path.join(DEFAULT_DATA_DIR, default_db_name)
     resolved_jsonl = jsonl_path or os.path.join(DEFAULT_DATA_DIR, default_jsonl_name)
-    resolved_playbooks = playbooks_dir or DEFAULT_PLAYBOOKS_DIR
+    if playbooks_dir:
+        resolved_playbooks = playbooks_dir
+    elif demo:
+        resolved_playbooks = os.path.join(DEFAULT_DATA_DIR, "demo_playbooks")
+        os.makedirs(os.path.join(resolved_playbooks, "bots"), exist_ok=True)
+        for root_dir, _, files in os.walk(DEFAULT_PLAYBOOKS_DIR):
+            rel = os.path.relpath(root_dir, DEFAULT_PLAYBOOKS_DIR)
+            dst_dir = os.path.join(resolved_playbooks, rel) if rel != "." else resolved_playbooks
+            os.makedirs(dst_dir, exist_ok=True)
+            for fname in files:
+                src_f = os.path.join(root_dir, fname)
+                dst_f = os.path.join(dst_dir, fname)
+                if not os.path.exists(dst_f):
+                    shutil.copy2(src_f, dst_f)
+    else:
+        resolved_playbooks = DEFAULT_PLAYBOOKS_DIR
 
     db = DeskDB(resolved_db, jsonl_path=resolved_jsonl)
     sse_hub = SSEHub()
