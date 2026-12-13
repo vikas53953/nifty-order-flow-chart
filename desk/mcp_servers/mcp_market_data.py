@@ -324,16 +324,24 @@ def get_raw_tick(
         try:
             with _CACHE_LOCK:
                 prev_oc = dict(_PREV_OC_MAP) if _LAST_VALID_OC_DATE == today_str else {}
-            parsed_oc, new_oc_map, exp_str = _le.parse_option_chain(
+            parsed_oc, new_oc_map, _exp_dates = _le.parse_option_chain(
                 oc_raw, spot_ltp, ref_fut, prev_oc, now_ist, india_vix=india_vix_val
             )
             if parsed_oc is not None:
-                oc_summary = parsed_oc
-                with _CACHE_LOCK:
-                    _PREV_OC_MAP = new_oc_map
-                    _LAST_VALID_OC = dict(parsed_oc)
-                    _LAST_VALID_OC_DATE = today_str
-                    _LAST_VALID_OC_EXPIRY = str(exp_str) if exp_str else None
+                chain_expiry = parsed_oc.get("expiry") or (
+                    ((oc_raw.get("optionChain") or {}).get("expiryDetailsDto") or {}).get("currentExpiry")
+                )
+                chain_expiry_str = str(chain_expiry).strip() if isinstance(chain_expiry, str) and chain_expiry.strip() else None
+                if chain_expiry_str and chain_expiry_str < today_str:
+                    errors.append(f"option_chain_expired: {chain_expiry_str} < {today_str}")
+                    oc_summary = _cached_oc_for_today(today_str)
+                else:
+                    oc_summary = parsed_oc
+                    with _CACHE_LOCK:
+                        _PREV_OC_MAP = new_oc_map
+                        _LAST_VALID_OC = dict(parsed_oc)
+                        _LAST_VALID_OC_DATE = today_str
+                        _LAST_VALID_OC_EXPIRY = chain_expiry_str
             else:
                 oc_summary = _cached_oc_for_today(today_str)
         except Exception as exc:
