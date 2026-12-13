@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -162,10 +163,13 @@ def _deterministic_qa_answer(
     basis_txt = f"{basis}" if basis is not None else "-"
     walls = p.get("nearest_walls") or {}
     oc = p.get("options_walls") or {}
-    sup = walls.get("support") or (oc.get("put_wall") if isinstance(oc, dict) else None)
-    res = walls.get("resistance") or (oc.get("call_wall") if isinstance(oc, dict) else None)
-    dist_sup = walls.get("dist_sup")
-    dist_res = walls.get("dist_res")
+    gw = (oc.get("gamma_walls") or {}) if isinstance(oc, dict) else {}
+    opt_put_wall = (oc.get("put_wall") if isinstance(oc, dict) else None) or gw.get("put_gamma_wall")
+    opt_call_wall = (oc.get("call_wall") if isinstance(oc, dict) else None) or gw.get("call_gamma_wall")
+    sup = opt_put_wall if opt_put_wall is not None else walls.get("support")
+    res = opt_call_wall if opt_call_wall is not None else walls.get("resistance")
+    dist_sup = walls.get("dist_sup") if opt_put_wall in (None, walls.get("support")) else None
+    dist_res = walls.get("dist_res") if opt_call_wall in (None, walls.get("resistance")) else None
     opt_txt = call.get("groww_option_text") or "Groww option unavailable"
     reason = call.get("reason") or "No active v4 trigger yet."
     entry = call.get("entry")
@@ -173,26 +177,32 @@ def _deterministic_qa_answer(
     t1 = call.get("t1")
 
     q = (question or "").lower()
-    parts = [f"{symbol} is {action} at LTP {ltp_txt} ({p.get('day_type') or 'RANGE'})."]
+    demo_tag = " [DEMO]" if p.get("demo_mode") else ""
+    parts = [f"{symbol}{demo_tag} is {action} at LTP {ltp_txt} ({p.get('day_type') or 'RANGE'})."]
+    matched = False
 
-    if any(k in q for k in ("wall", "put", "call", "support", "resist", "gamma")):
+    if re.search(r"\b(wall|walls|put|call|support|resistance|gamma)\b", q):
+        matched = True
         sup_s = f"{sup} ({dist_sup} pts below)" if sup is not None and dist_sup is not None else str(sup or "-")
         res_s = f"{res} ({dist_res} pts above)" if res is not None and dist_res is not None else str(res or "-")
-        parts.append(f"Nearest put/support wall: {sup_s}; call/resistance wall: {res_s}.")
-    elif any(k in q for k in ("stop", "sl", "target", "t1", "entry", "level", "risk")):
+        parts.append(f"Option-chain put wall: {sup_s}; call wall: {res_s}.")
+    if re.search(r"\b(stop|sl|target|t1|entry|level|levels|risk)\b", q):
+        matched = True
         if entry is not None and stop is not None:
             t1_txt = f"{float(t1):,.1f}" if t1 is not None else "-"
             parts.append(f"Levels: Entry {float(entry):,.1f}, SL {float(stop):,.1f}, T1 {t1_txt} ({call.get('runner_mode') or 'FIXED_T2'}).")
         else:
-            parts.append(f"No active entry levels yet; VWAP is {vwap_txt} and nearest walls are {sup or '-'} / {res or '-'}.")
-    elif any(k in q for k in ("breadth", "vwap", "basis", "oi", "flow", "delta")):
+            parts.append(f"No active entry levels yet; VWAP is {vwap_txt} and walls are {sup or '-'} / {res or '-'}.")
+    if re.search(r"\b(breadth|vwap|basis|oi|flow|delta)\b", q):
+        matched = True
         parts.append(
             f"VWAP is {vwap_txt}, breadth {green}/{total_b} green, basis {basis_txt}, "
             f"OI 3m/15m {p.get('oi_3m', 0)}/{p.get('oi_15m', 0)}."
         )
-    elif any(k in q for k in ("groww", "option", "strike", "ce", "pe", "lot", "premium")):
+    if re.search(r"\b(groww|option|options|strike|ce|pe|lot|premium)\b", q):
+        matched = True
         parts.append(f"Groww pick: {opt_txt}.")
-    else:
+    if not matched:
         parts.append(
             f"VWAP {vwap_txt}, breadth {green}/{total_b} green, walls {sup or '-'}/{res or '-'}. "
             f"Reason: {reason} Groww: {opt_txt}."
