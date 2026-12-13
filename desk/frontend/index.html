@@ -1027,7 +1027,7 @@
           document.getElementById("top-day-pnl").textContent = `${Number(tape.daily_pnl_pts || 0).toFixed(1)} pts`;
 
           document.getElementById("global-pulse-grid").innerHTML = [
-            ["Nasdaq Fut", `${pulse.nasdaq_fut?.change_pct ?? 0}%`],
+            ["Nasdaq Fut", pulse.nasdaq_fut?.change_pct != null ? `${pulse.nasdaq_fut.change_pct}%` : "—"],
             ["India VIX", pulse.india_vix?.value ?? "—"],
             ["USD/INR", pulse.usdinr?.value ?? "—"],
             ["Veto Weight", `${pulse.veto_weight} (Display-Only)`],
