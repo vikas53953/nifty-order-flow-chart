@@ -162,9 +162,13 @@ class DeskOrchestrator:
 
         os.makedirs(os.path.join(self.playbooks_dir, "bots"), exist_ok=True)
         self._seed_defaults()
-        self._active_trade = infer_active_trade_from_messages(
-            self.db.get_messages("nifty", limit=200)
-        )
+        found_state, saved_trade = self.db.get_state("nifty_active_trade")
+        if found_state:
+            self._active_trade = dict(saved_trade) if isinstance(saved_trade, dict) else None
+        else:
+            self._active_trade = infer_active_trade_from_messages(
+                self.db.get_messages("nifty", limit=200)
+            )
 
     def _seed_defaults(self) -> None:
         for spec in DEFAULT_BOT_SPECS:
@@ -372,14 +376,17 @@ class DeskOrchestrator:
         if "active_trade" in parsed:
             at_val = parsed.get("active_trade")
             self._active_trade = dict(at_val) if isinstance(at_val, dict) else None
+            self.db.set_state("nifty_active_trade", self._active_trade)
         else:
             inferred = infer_active_trade_from_messages(
                 [{"role": "assistant", "msg_kind": "action_call", "content_md": action_call}]
             )
             if action_call.upper().startswith("DO EXIT"):
                 self._active_trade = None
+                self.db.set_state("nifty_active_trade", None)
             elif inferred is not None:
                 self._active_trade = inferred
+                self.db.set_state("nifty_active_trade", self._active_trade)
 
         setup_changed = bool(parsed.get("setup_changed"))
         raw_card = parsed.get("card")

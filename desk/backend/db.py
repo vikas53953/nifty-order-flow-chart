@@ -87,6 +87,12 @@ class DeskDB:
                   recorded_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS desk_state (
+                  key TEXT PRIMARY KEY,
+                  value_json TEXT,
+                  updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_bot_id_id ON messages(bot_id, id);
                 """
             )
@@ -385,3 +391,30 @@ class DeskDB:
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_state(self, key: str) -> tuple[bool, Any]:
+        """Return (found, decoded_value) from desk_state."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM desk_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return False, None
+            raw = row["value_json"]
+            return True, (json.loads(raw) if raw is not None else None)
+
+    def set_state(self, key: str, value: Any) -> None:
+        """Persist a JSON-serializable state value (including None) in desk_state."""
+        encoded = json.dumps(value) if value is not None else None
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO desk_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                  value_json = excluded.value_json,
+                  updated_at = excluded.updated_at
+                """,
+                (key, encoded, utc_now_iso()),
+            )
