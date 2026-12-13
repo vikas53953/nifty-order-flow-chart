@@ -1799,6 +1799,13 @@ def load_state(today_str, state_file=STATE_FILE):
                     ts = default_trade_state()
                     ts.update(state["trade_state"])
                     state["trade_state"] = ts
+            elif isinstance(loaded, dict):
+                # Preserve any unclosed overnight trade across midnight while resetting daily counters
+                prev_ts = loaded.get("trade_state")
+                if isinstance(prev_ts, dict) and prev_ts.get("active_trade"):
+                    state["trade_state"]["active_trade"] = prev_ts["active_trade"]
+                    state["trade_state"]["status"] = prev_ts.get("status") or "OPEN"
+                    state["position"] = prev_ts["active_trade"].get("direction") or loaded.get("position", "FLAT")
         except Exception:
             pass
     return state
@@ -1826,7 +1833,7 @@ def _refresh_risk_locks(trade_state, risk_cfg):
         trade_state["lock_reason"] = None
 
 
-def evaluate_active_trade(trade_state, ltp, trail_15m, risk_cfg):
+def evaluate_active_trade(trade_state, ltp, trail_15m, risk_cfg, active_symbol=None):
     """Evaluate active trade against live LTP and 15m swing trail; return trade flags."""
     flags = []
     t = trade_state.get("active_trade")
@@ -1836,6 +1843,11 @@ def evaluate_active_trade(trade_state, ltp, trail_15m, risk_cfg):
     if not t:
         trade_state["status"] = "FLAT"
         trade_state["unrealized_pnl_pts"] = 0.0
+        return flags
+
+    t_sym = (t.get("symbol") or "").upper()
+    if active_symbol and t_sym and t_sym != active_symbol.upper():
+        flags.append(f"ACTIVE_TRADE_SYMBOL_MISMATCH ({t_sym} vs {active_symbol.upper()}; manage manually)")
         return flags
 
     side = t["direction"]
@@ -1985,6 +1997,8 @@ def scale_t1(price, state_file=STATE_FILE, now=None):
     t = ts.get("active_trade")
     if not t:
         return {"ok": False, "error": "No active trade to scale out"}
+    if t.get("t1_hit"):
+        return {"ok": False, "error": "T1 already scaled out"}
     t["t1_hit"] = True
     t["t1_exit_price"] = float(price)
     t["stop_loss"] = float(t["entry_price"])
@@ -2292,8 +2306,15 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
         "source": trail_source,
     }
 
+    # Reload latest trade_state before evaluating/saving so concurrent manual trades are never clobbered
+    fresh_state = load_state(today_str, state_file=state_file)
+    state["trade_state"] = fresh_state["trade_state"]
+    state["position"] = fresh_state.get("position", state.get("position", "FLAT"))
+
     # Evaluate persistent trade state & account risk locks
-    trade_flags = evaluate_active_trade(state["trade_state"], ltp, trail_15m, risk_cfg)
+    trade_flags = evaluate_active_trade(
+        state["trade_state"], ltp, trail_15m, risk_cfg, active_symbol=active_symbol
+    )
     save_state(state, state_file=state_file)
 
     # Pro flags (NOTE: Global Pulse Nasdaq/USDINR has ZERO veto weight)
