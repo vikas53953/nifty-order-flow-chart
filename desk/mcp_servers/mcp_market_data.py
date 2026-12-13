@@ -263,12 +263,14 @@ def get_raw_tick(
         active_symbol = rollover.get("active_symbol") or base_symbol
         if rollover.get("auto_rolled") and isinstance(next_fq, dict):
             fq = next_fq
+            candles_1m = []
+            candles_5m_wk = []
             try:
-                candles_1m = fn_groww_candles(active_symbol, "daily", 1) or candles_1m
+                candles_1m = fn_groww_candles(active_symbol, "daily", 1) or []
             except Exception as exc:
                 errors.append(f"rolled_1m_candles: {type(exc).__name__}: {exc}")
             try:
-                candles_5m_wk = fn_groww_candles(active_symbol, "weekly", 5) or candles_5m_wk
+                candles_5m_wk = fn_groww_candles(active_symbol, "weekly", 5) or []
             except Exception as exc:
                 errors.append(f"rolled_5m_candles: {type(exc).__name__}: {exc}")
     except Exception as exc:
