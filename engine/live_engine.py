@@ -1957,6 +1957,7 @@ def open_trade(
         "direction": side,
         "entry_price": entry,
         "entry_time": now.strftime("%H:%M"),
+        "opened_at_ts": round(now.timestamp(), 3),
         "stop_loss": stop,
         "initial_stop": stop,
         "t1_target": t1,
@@ -2041,9 +2042,12 @@ def close_trade(
     risk_pts = float(t.get("risk_pts") or 0.0)
     r_mult = round(pnl_pts / risk_pts, 2) if risk_pts > 0 else ""
 
+    entry_date = t.get("date", today_str)
+    note_parts = [p for p in [reason, f"opened {entry_date}" if entry_date != today_str else ""] if p]
     closed = {
         "trade_id": t["trade_id"],
-        "date": t.get("date", today_str),
+        "date": today_str,
+        "entry_date": entry_date,
         "entry_time": t.get("entry_time", ""),
         "exit_time": now.strftime("%H:%M"),
         "symbol": t.get("symbol", "NIFTY26DECFUT"),
@@ -2063,7 +2067,7 @@ def close_trade(
         "setup_tag": t.get("setup_tag", ""),
         "mistake_tag": mistake_tag or "none",
         "engine_version": ENGINE_VERSION,
-        "notes": reason,
+        "notes": " | ".join(note_parts),
     }
     ts["closed_trades"].append(closed)
     ts["day_pnl_pts"] = round(float(ts.get("day_pnl_pts") or 0.0) + pnl_pts, 2)
@@ -2090,6 +2094,7 @@ def close_trade(
 
 def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE, metrics_log_file=METRICS_LOG_FILE):
     now = datetime.datetime.now(IST)
+    tick_fetch_ts = now.timestamp()
     today_str = now.strftime("%Y-%m-%d")
     hhmm = now.strftime("%H:%M")
 
@@ -2311,10 +2316,19 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
     state["trade_state"] = fresh_state["trade_state"]
     state["position"] = fresh_state.get("position", state.get("position", "FLAT"))
 
-    # Evaluate persistent trade state & account risk locks
-    trade_flags = evaluate_active_trade(
-        state["trade_state"], ltp, trail_15m, risk_cfg, active_symbol=active_symbol
+    # Evaluate persistent trade state & account risk locks (skip pre-entry quotes for trades opened mid-tick)
+    fresh_active = state["trade_state"].get("active_trade")
+    opened_after_fetch = (
+        isinstance(fresh_active, dict)
+        and fresh_active.get("opened_at_ts") is not None
+        and float(fresh_active["opened_at_ts"]) > tick_fetch_ts
     )
+    if opened_after_fetch:
+        trade_flags = []
+    else:
+        trade_flags = evaluate_active_trade(
+            state["trade_state"], ltp, trail_15m, risk_cfg, active_symbol=active_symbol
+        )
     save_state(state, state_file=state_file)
 
     # Pro flags (NOTE: Global Pulse Nasdaq/USDINR has ZERO veto weight)
