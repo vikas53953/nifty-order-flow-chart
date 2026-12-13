@@ -66,8 +66,8 @@ def _make_demo_cli_runner() -> Callable[..., Any]:
 
     def demo_runner(cmd: list[str], **kwargs: Any) -> _DemoCompletedProcess:
         prompt = kwargs.get("input") or " ".join(cmd)
-        # Detect raw tick turn vs interactive Q&A
-        if '"fut_ltp"' in prompt and '"call_wall"' in prompt:
+        # Detect raw tick turn vs interactive Q&A (Chief of Staff embeds tick JSON after "User question:")
+        if '"fut_ltp"' in prompt and '"call_wall"' in prompt and "User question:" not in prompt and "Chief of Staff consultation:" not in prompt:
             step = tick_counter["n"] % 3
             tick_counter["n"] += 1
             if step == 0:
@@ -558,8 +558,10 @@ def create_desk_server(
 ) -> tuple[ThreadingHTTPServer, DeskContext]:
     """Build and bind the loopback-only Local Multi-Bot AI Trading Desk server."""
     safe_host = validate_loopback_host(host)
-    resolved_db = db_path or os.path.join(DEFAULT_DATA_DIR, "desk.db")
-    resolved_jsonl = jsonl_path or os.path.join(DEFAULT_DATA_DIR, "live_metrics_log.jsonl")
+    default_db_name = "demo_desk.db" if demo else "desk.db"
+    default_jsonl_name = "demo_live_metrics_log.jsonl" if demo else "live_metrics_log.jsonl"
+    resolved_db = db_path or os.path.join(DEFAULT_DATA_DIR, default_db_name)
+    resolved_jsonl = jsonl_path or os.path.join(DEFAULT_DATA_DIR, default_jsonl_name)
     resolved_playbooks = playbooks_dir or DEFAULT_PLAYBOOKS_DIR
 
     db = DeskDB(resolved_db, jsonl_path=resolved_jsonl)
