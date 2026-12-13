@@ -348,6 +348,10 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/health":
                 health = ctx.router.get_health_snapshot()
+                live_pnl = round(
+                    ctx.daily_pnl_pts + mcp_journal.get_today_pnl_pts(db_path=ctx.db.db_path),
+                    2,
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -356,7 +360,7 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                         "host": ctx.host,
                         "port": ctx.port,
                         "demo": ctx.demo,
-                        "daily_pnl_pts": ctx.daily_pnl_pts,
+                        "daily_pnl_pts": live_pnl,
                         "active_provider": health["active_provider"],
                         "state": health["state"],
                         "failover": health,
@@ -376,8 +380,12 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 latest = ctx.db.get_latest_tick_snapshot()
                 recent = ctx.db.list_tick_snapshots(limit=12)
                 feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
+                live_pnl = round(
+                    ctx.daily_pnl_pts + mcp_journal.get_today_pnl_pts(db_path=ctx.db.db_path),
+                    2,
+                )
                 banners = evaluate_safety_banners(
-                    daily_pnl_pts=ctx.daily_pnl_pts,
+                    daily_pnl_pts=live_pnl,
                     feed_fresh=feed_fresh,
                 )
                 self._send_json(
@@ -386,7 +394,7 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                         "latest": latest,
                         "recent": recent,
                         "safety_banners": banners,
-                        "daily_pnl_pts": ctx.daily_pnl_pts,
+                        "daily_pnl_pts": live_pnl,
                     },
                 )
                 return
@@ -580,7 +588,13 @@ def create_desk_server(
     scheduler = RawTickScheduler(
         db=db,
         fetch_raw_fn=effective_fetcher,
-        on_tick_ai_fn=lambda snap: orchestrator.handle_nifty_tick(snap, daily_pnl_pts=daily_pnl_pts),
+        on_tick_ai_fn=lambda snap: orchestrator.handle_nifty_tick(
+            snap,
+            daily_pnl_pts=round(
+                float(daily_pnl_pts) + mcp_journal.get_today_pnl_pts(db_path=db.db_path),
+                2,
+            ),
+        ),
         interval_sec=180,
         sse_hub=sse_hub,
     )
@@ -623,10 +637,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app", action="store_true", help="Launch Edge/Chrome --app desktop window")
     parser.add_argument("--demo", action="store_true", help="Run offline demo mode with simulated AI + ticks")
     parser.add_argument("--auto-loop", action="store_true", help="Start 3-minute NSE market-hours background loop")
+    parser.add_argument("--daily-pnl-pts", type=float, default=0.0, help="Starting intraday P&L offset in points")
     parser.add_argument("--pid-file", default=None, help="Write daemon PID to file for Stop-TradingDesk.bat")
     args = parser.parse_args(argv)
 
-    server, ctx = create_desk_server(host=args.host, port=args.port, demo=args.demo)
+    server, ctx = create_desk_server(
+        host=args.host,
+        port=args.port,
+        demo=args.demo,
+        daily_pnl_pts=args.daily_pnl_pts,
+    )
     url = f"http://{ctx.host}:{ctx.port}/?token={ctx.boot_token}"
 
     if args.pid_file:
