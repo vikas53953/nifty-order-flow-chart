@@ -373,20 +373,21 @@ class DeskOrchestrator:
         raw_tools = parsed.get("tools_used") if isinstance(parsed.get("tools_used"), list) else parsed.get("tool_calls")
         tool_calls = list(raw_tools) if isinstance(raw_tools, list) else ["mcp:groww_raw_tick"]
 
+        trade_state_changed = False
         if "active_trade" in parsed:
             at_val = parsed.get("active_trade")
             self._active_trade = dict(at_val) if isinstance(at_val, dict) else None
-            self.db.set_state("nifty_active_trade", self._active_trade)
+            trade_state_changed = True
         else:
             inferred = infer_active_trade_from_messages(
                 [{"role": "assistant", "msg_kind": "action_call", "content_md": action_call}]
             )
             if action_call.upper().startswith("DO EXIT"):
                 self._active_trade = None
-                self.db.set_state("nifty_active_trade", None)
+                trade_state_changed = True
             elif inferred is not None:
                 self._active_trade = inferred
-                self.db.set_state("nifty_active_trade", self._active_trade)
+                trade_state_changed = True
 
         setup_changed = bool(parsed.get("setup_changed"))
         raw_card = parsed.get("card")
@@ -418,6 +419,8 @@ class DeskOrchestrator:
             tool_calls=tool_calls,
             card_json=card_to_attach,
         )
+        if trade_state_changed:
+            self.db.set_state("nifty_active_trade", self._active_trade)
 
         if self.sse_hub is not None:
             self.sse_hub.publish("message_created", {"bot_id": "nifty", "message": msg1})
