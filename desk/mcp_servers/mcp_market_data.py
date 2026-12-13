@@ -78,19 +78,46 @@ def _fetch_yahoo_spot() -> float | None:
 
 def get_raw_tick(*, demo: bool = False) -> dict[str, Any]:
     """Fetch raw 3-minute market sensor numbers ONLY (zero trade or wake-gate rules)."""
-    snap = _demo_snapshot()
     if demo:
-        return snap
+        return _demo_snapshot()
 
     spot = _fetch_yahoo_spot()
-    if spot is not None:
-        snap["spot_ltp"] = round(spot, 2)
-        snap["fut_ltp"] = round(spot + 23.2, 2)
-        snap["basis"] = round(snap["fut_ltp"] - snap["spot_ltp"], 2)
-        snap["feed_fresh"] = True
-    else:
-        snap["feed_fresh"] = False
-    return snap
+    # Never fabricate futures, VWAP, option quotes, or breadth from demo data in live mode.
+    # Mark feed_fresh=False until live Groww futures + option-chain quotes are confirmed.
+    return {
+        "ts_ist": _now_ist_str(),
+        "feed_fresh": False,
+        "symbol": "NIFTY26DECFUT",
+        "fut_ltp": None,
+        "spot_ltp": round(spot, 2) if spot is not None else None,
+        "basis": None,
+        "vwap": None,
+        "sd_bands": {"plus_1sd": None, "minus_1sd": None},
+        "dpoc": None,
+        "prior_levels": {"pdh": None, "pdl": None, "pdc": None},
+        "atm_pcr": None,
+        "call_wall": None,
+        "put_wall": None,
+        "ce": {
+            "contract": None,
+            "ltp": None,
+            "lot_cost": None,
+            "delta": None,
+            "iv": None,
+            "theta": None,
+            "oi_change": None,
+        },
+        "pe": {
+            "contract": None,
+            "ltp": None,
+            "lot_cost": None,
+            "delta": None,
+            "iv": None,
+            "theta": None,
+            "oi_change": None,
+        },
+        "top10_breadth": {"green": None, "red": None, "total": 10, "leaders": []},
+    }
 
 
 def get_option_chain_oi(*, demo: bool = False) -> dict[str, Any]:
