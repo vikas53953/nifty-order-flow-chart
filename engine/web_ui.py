@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import threading
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -226,8 +227,8 @@ class DashboardContext:
                     mid = str(item.get("id") or "")
                     if mid.startswith("msg-"):
                         try:
-                            max_seq = max(max_seq, int(mid.split("-", 1)[1]))
-                        except ValueError:
+                            max_seq = max(max_seq, int(mid.split("-")[1]))
+                        except (ValueError, IndexError):
                             pass
         except OSError:
             return
@@ -247,15 +248,16 @@ class DashboardContext:
         now = datetime.datetime.now(eng.IST)
         with self._lock:
             self._msg_seq += 1
+            msg_meta = dict(meta or {})
             msg = {
-                "id": f"msg-{self._msg_seq:04d}",
+                "id": f"msg-{self._msg_seq:04d}-{uuid.uuid4().hex[:6]}",
                 "ts_ist": now.strftime("%I:%M:%S %p IST"),
                 "role": role,
                 "kind": kind,
                 "text": text,
                 "setup_changed": bool(setup_changed),
                 "card": card,
-                "meta": meta or {},
+                "meta": msg_meta,
             }
             self._chat_messages.append(msg)
             if len(self._chat_messages) > 1000:
@@ -268,8 +270,9 @@ class DashboardContext:
                     with open(self.chat_history_file, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(msg, separators=(",", ":")) + "\n")
                         fh.flush()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    msg_meta["persisted"] = False
+                    self.last_error = f"chat_history_write_failed: {exc}"
             return msg
 
     def get_chat_messages(self, since_id: str | None = None, limit: int = 200) -> dict:
