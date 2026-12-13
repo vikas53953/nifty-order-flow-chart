@@ -969,23 +969,28 @@
         if (botId === state.activeBotId) renderMessages();
       }
 
+      function fmtPrice(val) {
+        if (val === null || val === undefined || val === "" || Number.isNaN(Number(val))) return "—";
+        return Number(val).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      }
+
       function renderTapeAndOptions(snap) {
         if (!snap) return;
         state.latestTick = snap;
-        document.getElementById("top-fut-ltp").textContent = Number(snap.fut_ltp || 0).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-        document.getElementById("top-vwap").textContent = Number(snap.vwap || 0).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+        document.getElementById("top-fut-ltp").textContent = fmtPrice(snap.fut_ltp);
+        document.getElementById("top-vwap").textContent = fmtPrice(snap.vwap);
 
         const b = snap.top10_breadth || {};
         const kv = [
           ["Symbol", snap.symbol || "NIFTY26DECFUT"],
-          ["Futures LTP", snap.fut_ltp],
-          ["Spot LTP", snap.spot_ltp],
-          ["Basis", snap.basis],
-          ["VWAP", snap.vwap],
-          ["DPOC", snap.dpoc],
-          ["Call Wall", snap.call_wall],
-          ["Put Wall", snap.put_wall],
-          ["ATM PCR", snap.atm_pcr],
+          ["Futures LTP", snap.fut_ltp ?? "—"],
+          ["Spot LTP", snap.spot_ltp ?? "—"],
+          ["Basis", snap.basis ?? "—"],
+          ["VWAP", snap.vwap ?? "—"],
+          ["DPOC", snap.dpoc ?? "—"],
+          ["Call Wall", snap.call_wall ?? "—"],
+          ["Put Wall", snap.put_wall ?? "—"],
+          ["ATM PCR", snap.atm_pcr ?? "—"],
           ["Top-10 Breadth", `${b.green ?? "—"}/${b.total ?? 10} Green`],
         ];
         document.getElementById("tape-kv-grid").innerHTML = kv.map(([k, v]) =>
