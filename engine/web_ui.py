@@ -253,7 +253,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div style="display:flex; gap:6px; align-items:center;">
           <input id="mgmt-price" type="number" step="0.5" placeholder="Price" style="width:105px;" />
           <input id="mgmt-reason" type="text" placeholder="Exit reason" style="width:150px;" />
-          <button class="good" onclick="scaleT1()">Scale 50% T1</button>
+          <button class="good" id="btn-scale-t1" onclick="scaleT1()">Scale 50% T1</button>
           <button class="danger" onclick="closeTrade()">Close Trade</button>
         </div>
       </div>
@@ -288,27 +288,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 const $ = (id) => document.getElementById(id);
 const fmt = (v) => (v === null || v === undefined || v === "") ? "-" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 1 });
+const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+let lastAutoFillSig = null;
+let formDirty = false;
+["tr-side", "tr-entry", "tr-stop", "tr-t1", "tr-setup", "tr-opt", "tr-opt-ltp", "tr-lots"].forEach((id) => {
+  const el = $(id);
+  if (el) el.addEventListener("input", () => { formDirty = true; });
+});
 
 function setMsg(txt) { $("status-msg").textContent = txt || ""; }
 
 function statusPill(st) {
   const s = (st || "NEUTRAL").toUpperCase();
   const cls = s === "ACTIVE" ? "pill-active" : s === "VETO" ? "pill-veto" : s === "CAUTION" ? "pill-caution" : "pill-neutral";
-  return `<span class="pill ${cls}">${s}</span>`;
+  return `<span class="pill ${cls}">${esc(s)}</span>`;
 }
 
 function renderOptCard(label, opt) {
-  if (!opt) return `<div class="opt-box"><div class="opt-title">${label}</div><div class="muted">Unavailable</div></div>`;
+  if (!opt) return `<div class="opt-box"><div class="opt-title">${esc(label)}</div><div class="muted">Unavailable</div></div>`;
   const grade = opt.quality_grade || "-";
   const gCls = grade === "GOOD" ? "g" : grade === "CAUTION" ? "a" : "r";
   const warns = (opt.quality_warnings || []).join(", ");
   return `
     <div class="opt-box">
-      <div class="opt-title">${label} <span class="${gCls}">[${grade}]</span></div>
-      <div class="opt-name">${opt.display || opt.contract_id || "-"}</div>
-      <div class="opt-meta">LTP: <strong>${fmt(opt.ltp)}</strong> | Lot: <strong>Rs ${opt.lot_cost ? Math.round(opt.lot_cost).toLocaleString("en-IN") : "-"}</strong></div>
-      <div class="opt-meta">IV: ${opt.iv_pct ?? "-"}% | Delta: ${opt.delta ?? "-"} | Theta/d: ${opt.theta_per_day ?? "-"}</div>
-      ${warns ? `<div class="a" style="font-size:11px;margin-top:4px;">${warns}</div>` : ""}
+      <div class="opt-title">${esc(label)} <span class="${gCls}">[${esc(grade)}]</span></div>
+      <div class="opt-name">${esc(opt.display || opt.contract_id || "-")}</div>
+      <div class="opt-meta">LTP: <strong>${esc(fmt(opt.ltp))}</strong> | Lot: <strong>Rs ${opt.lot_cost ? Math.round(opt.lot_cost).toLocaleString("en-IN") : "-"}</strong></div>
+      <div class="opt-meta">IV: ${esc(opt.iv_pct ?? "-")}% | Delta: ${esc(opt.delta ?? "-")} | Theta/d: ${esc(opt.theta_per_day ?? "-")}</div>
+      ${warns ? `<div class="a" style="font-size:11px;margin-top:4px;">${esc(warns)}</div>` : ""}
     </div>`;
 }
 
@@ -349,18 +356,26 @@ function renderState(data) {
       aiBox.style.display = "none";
     }
 
-    // Auto-fill open trade fields if empty
-    if (!$("tr-entry").value && c.entry) $("tr-entry").value = c.entry;
-    if (!$("tr-stop").value && c.stop) $("tr-stop").value = c.stop;
-    if (!$("tr-t1").value && c.t1) $("tr-t1").value = c.t1;
-    if (c.side) $("tr-side").value = c.side;
+    // Atomically auto-fill open trade fields on a new actionable setup unless user edited the form
+    const setupKey = `${c.signature || ""}|${c.entry ?? ""}|${c.stop ?? ""}|${c.t1 ?? ""}`;
+    if (!formDirty && c.is_actionable && c.entry && c.stop && setupKey !== lastAutoFillSig) {
+      if (c.side) $("tr-side").value = c.side;
+      $("tr-entry").value = c.entry;
+      $("tr-stop").value = c.stop;
+      $("tr-t1").value = c.t1 ?? "";
+      $("tr-setup").value = c.setup_tag || "";
+      const go = c.groww_option || {};
+      $("tr-opt").value = go.contract_id || "";
+      $("tr-opt-ltp").value = go.ltp ?? "";
+      lastAutoFillSig = setupKey;
+    }
 
     // 9 edges
     $("edges-grid").innerHTML = (cycle.edges || []).map((e) => `
       <div class="edge-card">
-        <div class="edge-top"><span class="edge-name">#${e.id} ${e.name}</span>${statusPill(e.status)}</div>
-        <div class="edge-head">${e.headline || "-"}</div>
-        <div class="edge-det">${e.detail || ""}</div>
+        <div class="edge-top"><span class="edge-name">#${esc(e.id)} ${esc(e.name)}</span>${statusPill(e.status)}</div>
+        <div class="edge-head">${esc(e.headline || "-")}</div>
+        <div class="edge-det">${esc(e.detail || "")}</div>
       </div>`).join("");
 
     // Groww CE/PE
@@ -388,7 +403,7 @@ function renderState(data) {
     const nq = (gp.nasdaq_fut || {}).pct;
     const inr = (gp.usdinr || {}).price ?? "-";
     $("global-pulse-line").textContent = `Global Pulse (display-only, 0 veto): India VIX ${vix} | Nasdaq ${nq !== undefined && nq !== null ? nq + "%" : "-"} | USD/INR ${inr}`;
-    $("flags-box").innerHTML = (p.pro_flags || []).slice(0, 14).map((f) => `<span class="flag">${f}</span>`).join("");
+    $("flags-box").innerHTML = (p.pro_flags || []).slice(0, 14).map((f) => `<span class="flag">${esc(f)}</span>`).join("");
   }
 
   // Trade state + Risk guardrails
@@ -400,8 +415,13 @@ function renderState(data) {
 
   const act = ts.active_trade;
   if (act) {
+    const actSide = act.direction || act.side || "-";
+    const actEntry = act.entry_price ?? act.entry ?? "-";
+    const actT1 = act.t1_target ?? act.t1 ?? "-";
     $("active-trade-bar").style.display = "block";
-    $("active-trade-text").textContent = `OPEN ${act.side} @ ${act.entry} | SL ${act.stop_loss} | T1 ${act.t1} | Unrealized: ${act.unrealized_pts ?? 0} pts | T1 Hit: ${act.t1_hit ? "YES" : "NO"}`;
+    $("active-trade-text").textContent = `OPEN ${actSide} @ ${actEntry} | SL ${act.stop_loss} | T1 ${actT1} | Unrealized: ${act.unrealized_pts ?? 0} pts | T1 Hit: ${act.t1_hit ? "YES" : "NO"}`;
+    const scaleBtn = $("btn-scale-t1");
+    if (scaleBtn) scaleBtn.disabled = Boolean(act.t1_hit);
   } else {
     $("active-trade-bar").style.display = "none";
   }
@@ -412,25 +432,25 @@ function renderState(data) {
   $("j-count").textContent = `${s.total_trades || 0} trades`;
   const netCls = (s.net_pts || 0) >= 0 ? "g" : "r";
   $("j-kpis").innerHTML = [
-    ["Net Pts", `<span class="${netCls}">${(s.net_pts || 0) >= 0 ? "+" : ""}${s.net_pts || 0}</span>`],
-    ["Win Rate", `${s.win_rate_pct || 0}%`],
-    ["Profit Factor", `${s.profit_factor || 0}`],
-    ["Max DD", `<span class="r">${s.max_drawdown_pts || 0}</span>`],
-    ["Green Days", `${s.green_days || 0}/${s.total_days || 0}`],
-  ].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+    ["Net Pts", `<span class="${netCls}">${(s.net_pts || 0) >= 0 ? "+" : ""}${esc(s.net_pts || 0)}</span>`],
+    ["Win Rate", `${esc(s.win_rate_pct || 0)}%`],
+    ["Profit Factor", `${esc(s.profit_factor || 0)}`],
+    ["Max DD", `<span class="r">${esc(s.max_drawdown_pts || 0)}</span>`],
+    ["Green Days", `${esc(s.green_days || 0)}/${esc(s.total_days || 0)}`],
+  ].map(([k, v]) => `<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join("");
 
   $("j-rows").innerHTML = (j.rows || []).map((r) => {
     const pnl = Number(r.pnl_pts || 0);
     const cls = pnl > 0 ? "g" : pnl < 0 ? "r" : "a";
     return `<tr>
-      <td><strong>${r.trade_id || ""}</strong><br><span class="muted">${r.date || ""}</span></td>
-      <td>${r.direction || ""}</td>
-      <td>${r.entry_price || "-"} -&gt; ${r.exit_price || "-"}</td>
+      <td><strong>${esc(r.trade_id || "")}</strong><br><span class="muted">${esc(r.date || "")}</span></td>
+      <td>${esc(r.direction || "")}</td>
+      <td>${esc(r.entry_price || "-")} -&gt; ${esc(r.exit_price || "-")}</td>
       <td class="${cls}">${pnl >= 0 ? "+" : ""}${pnl.toFixed(1)}</td>
-      <td>${r.r_multiple || "-"}</td>
-      <td>${r.option_contract || "-"}</td>
-      <td>${r.setup_tag || "-"}</td>
-      <td>${r.engine_version || "-"}</td>
+      <td>${esc(r.r_multiple || "-")}</td>
+      <td>${esc(r.option_contract || "-")}</td>
+      <td>${esc(r.setup_tag || "-")}</td>
+      <td>${esc(r.engine_version || "-")}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="8" class="muted">No trades logged yet.</td></tr>`;
 }
@@ -538,7 +558,39 @@ def _make_handler(ctx: DashboardContext):
                 return None, "json_body_must_be_object"
             return data, None
 
+        def _is_trusted_loopback(self, check_origin: bool = False) -> tuple[bool, str]:
+            allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+            host_hdr = (self.headers.get("Host") or "").strip()
+            if host_hdr:
+                parsed_host = urlparse(f"http://{host_hdr}").hostname or ""
+                if parsed_host.lower() not in allowed_hosts:
+                    return False, "untrusted_host"
+            if check_origin:
+                sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_fetch_site == "cross-site":
+                    return False, "cross_site_request_blocked"
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    origin_host = (urlparse(origin).hostname or "").lower()
+                    if origin_host not in allowed_hosts:
+                        return False, "untrusted_origin"
+                    if host_hdr:
+                        host_port = urlparse(f"http://{host_hdr}").port
+                        origin_port = urlparse(origin).port
+                        if host_port != origin_port:
+                            return False, "origin_port_mismatch"
+                referer = (self.headers.get("Referer") or "").strip()
+                if referer:
+                    ref_host = (urlparse(referer).hostname or "").lower()
+                    if ref_host not in allowed_hosts:
+                        return False, "untrusted_referer"
+            return True, ""
+
         def do_GET(self):  # noqa: N802
+            ok_req, req_err = self._is_trusted_loopback(check_origin=False)
+            if not ok_req:
+                self._send_json({"ok": False, "error": req_err}, status=HTTPStatus.FORBIDDEN)
+                return
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 self._send_html(DASHBOARD_HTML)
@@ -560,6 +612,10 @@ def _make_handler(ctx: DashboardContext):
             self._send_json({"ok": False, "error": "not_found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self):  # noqa: N802
+            ok_req, req_err = self._is_trusted_loopback(check_origin=True)
+            if not ok_req:
+                self._send_json({"ok": False, "error": req_err}, status=HTTPStatus.FORBIDDEN)
+                return
             path = urlparse(self.path).path
             body, err = self._read_json_body()
             if err:
