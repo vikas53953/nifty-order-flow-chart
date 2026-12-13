@@ -7,8 +7,13 @@ if exist "%PID_FILE%" (
     set "DESK_PID="
     set /p DESK_PID=<"%PID_FILE%"
     if not "!DESK_PID!"=="" (
-        echo Stopping Vikas AI Trading Desk daemon [PID !DESK_PID!] and child MCP processes...
-        taskkill /PID !DESK_PID! /T /F >nul 2>nul
+        powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + !DESK_PID!) -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*desk.backend.main*') { exit 0 } else { exit 1 }" >nul 2>nul
+        if !errorlevel! equ 0 (
+            echo Stopping Vikas AI Trading Desk daemon [PID !DESK_PID!] and child MCP processes...
+            taskkill /PID !DESK_PID! /T /F >nul 2>nul
+        ) else (
+            echo Stale PID file [PID !DESK_PID! is not desk.backend.main]; skipping taskkill.
+        )
     )
     del /q "%PID_FILE%" >nul 2>nul
     echo Vikas AI Trading Desk stopped cleanly.

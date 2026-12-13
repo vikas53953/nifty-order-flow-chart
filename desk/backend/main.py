@@ -696,6 +696,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.shutdown()
         server.server_close()
+        if args.pid_file and os.path.isfile(args.pid_file):
+            try:
+                os.remove(args.pid_file)
+            except OSError:
+                pass
     return 0
 
 
