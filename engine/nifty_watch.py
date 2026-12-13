@@ -238,7 +238,12 @@ def evaluate_action_call(payload: dict) -> dict:
         stop = active_trade.get("stop_loss")
         t1 = active_trade.get("t1_target") if active_trade.get("t1_target") is not None else active_trade.get("t1")
         unrl = active_trade.get("unrealized_pts")
-        if any(
+        mismatch_flag = next((f for f in flags if "ACTIVE_TRADE_SYMBOL_MISMATCH" in f), None)
+        if mismatch_flag:
+            action = "DO CHECK"
+            reason = f"Rollover mismatch ({mismatch_flag}); manage {side} trade manually."
+            setup_tag = "active_symbol_mismatch"
+        elif any(
             k in f
             for f in flags
             for k in ("ACTIVE_TRADE_STOP_HIT", "ACTIVE_TRADE_RUNNER_TRAIL_HIT", "ACTIVE_TRADE_T2_HIT", "STOP_HIT_EXIT_NOW")
@@ -341,8 +346,19 @@ def evaluate_action_call(payload: dict) -> dict:
         if action == "DO WAIT" and veto_notes:
             reason = f"Filtered out: {veto_notes[0]}."
 
-    groww_opt = _pick_groww_option(payload, side)
-    opt_str = format_groww_option(groww_opt)
+    held_opt_contract = (active_trade.get("option_contract") or "").strip() if active_trade else ""
+    if held_opt_contract:
+        snap_opt = _pick_groww_option(payload, side)
+        if snap_opt and snap_opt.get("contract_id") == held_opt_contract:
+            groww_opt = snap_opt
+            opt_str = format_groww_option(groww_opt)
+        else:
+            entry_opt_ltp = active_trade.get("option_entry_ltp")
+            groww_opt = {"contract_id": held_opt_contract, "display": held_opt_contract, "ltp": entry_opt_ltp}
+            opt_str = f"{held_opt_contract} (held @ {float(entry_opt_ltp):.1f})" if entry_opt_ltp not in (None, "") else f"{held_opt_contract} (held)"
+    else:
+        groww_opt = _pick_groww_option(payload, side)
+        opt_str = format_groww_option(groww_opt)
 
     if entry is not None and stop is not None and t1 is not None:
         levels_str = f"Entry {_fmt_price(entry)} | SL {_fmt_price(stop)} | T1 {_fmt_price(t1)}"
