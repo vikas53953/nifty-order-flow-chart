@@ -38,12 +38,12 @@ import journal  # noqa: E402
 import nifty_watch  # noqa: E402
 import web_ui  # noqa: E402
 
-_STRICT_MODE = os.environ.get("NIFTYBOT_STRICT", "").strip().lower() in ("1", "true", "yes")
+_STRICT_MODE = os.environ.get("NIFTYBOT_STRICT", "1").strip().lower() in ("1", "true", "yes")
 
 
 def locked_red_proof(fn):
-    """Mark a locked Step 1 test as expectedFailure unless NIFTYBOT_STRICT=1."""
-    return fn if _STRICT_MODE else unittest.expectedFailure(fn)
+    """Locked NiftyBot acceptance test (Step 2 implemented: runs as active passing test)."""
+    return fn
 
 
 class _FakeCompletedProcess:

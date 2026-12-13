@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -27,6 +28,13 @@ SYSTEM_INSTRUCTIONS = (
     "Line 1: Single action call ONLY (DO LONG, DO SHORT, DO HOLD, SCALE OUT, MOVE STOP TO BE, DO EXIT, or DO WAIT) "
     "plus Entry, Stop, and T1 if actionable.\n"
     "Line 2: One plain sentence with the key order-flow reason and the exact Groww 1-strike ITM CE/PE option."
+)
+
+QA_SYSTEM_INSTRUCTIONS = (
+    "You are NiftyBot, a concise Nifty Futures intraday order-flow co-pilot. "
+    "Answer the trader's follow-up question in 2-4 short plain-English sentences (aviation checklist style). "
+    "Use ONLY the numbers from the live v4 snapshot below; never invent prices, OI, or option premiums. "
+    "No emojis, no walls of text."
 )
 
 
@@ -75,34 +83,133 @@ def should_invoke_ai(
     return False
 
 
-def build_prompt(payload: dict, deterministic_call: dict) -> str:
-    """Build a compact, structured prompt from the v4 engine payload."""
-    vwap_prof = payload.get("vwap_profile") or {}
-    oc = payload.get("options_walls") or {}
+def _compact_snapshot(payload: dict | None, deterministic_call: dict | None) -> dict:
+    p = payload or {}
+    vwap_prof = p.get("vwap_profile") or {}
+    oc = p.get("options_walls") or {}
     groww = (oc.get("groww_options") or {}) if isinstance(oc, dict) else {}
-    breadth = payload.get("breadth") or {}
-    compact = {
-        "time_ist": payload.get("time_ist"),
-        "symbol": payload.get("symbol"),
-        "ltp": payload.get("ltp"),
-        "day_type": payload.get("day_type"),
-        "session_window": (payload.get("session_window") or {}).get("name"),
+    breadth = p.get("breadth") or {}
+    return {
+        "time_ist": p.get("time_ist"),
+        "symbol": p.get("symbol"),
+        "ltp": p.get("ltp"),
+        "day_type": p.get("day_type"),
+        "session_window": (p.get("session_window") or {}).get("name"),
         "vwap": vwap_prof.get("vwap"),
         "breadth_green": f"{breadth.get('green', 0)}/{breadth.get('total', 10)}",
         "basis": breadth.get("basis"),
-        "oi_3m": payload.get("oi_3m"),
-        "oi_15m": payload.get("oi_15m"),
+        "oi_3m": p.get("oi_3m"),
+        "oi_15m": p.get("oi_15m"),
+        "nearest_walls": p.get("nearest_walls"),
         "gamma_walls": oc.get("gamma_walls") if isinstance(oc, dict) else None,
         "groww_long_ce": groww.get("long_pick"),
         "groww_short_pe": groww.get("short_pick"),
-        "active_trade": (payload.get("trade_state") or {}).get("active_trade"),
-        "pro_flags": (payload.get("pro_flags") or [])[:12],
-        "deterministic_call": deterministic_call,
+        "active_trade": (p.get("trade_state") or {}).get("active_trade"),
+        "pro_flags": (p.get("pro_flags") or [])[:12],
+        "deterministic_call": deterministic_call or {},
     }
+
+
+def build_prompt(payload: dict, deterministic_call: dict) -> str:
+    """Build a compact, structured prompt from the v4 engine payload."""
+    compact = _compact_snapshot(payload, deterministic_call)
     return (
         f"{SYSTEM_INSTRUCTIONS}\n\n"
         f"Live v4 snapshot JSON:\n{json.dumps(compact, separators=(',', ':'))}\n"
     )
+
+
+def build_qa_prompt(
+    question: str,
+    payload: dict | None,
+    deterministic_call: dict | None,
+    recent_messages: list[dict] | None = None,
+) -> str:
+    """Build an interactive Q&A prompt grounded in live v4 state and recent chat."""
+    compact = _compact_snapshot(payload, deterministic_call)
+    history_lines = []
+    for msg in (recent_messages or [])[-6:]:
+        role = str(msg.get("role") or "assistant").upper()
+        txt = str(msg.get("text") or "").strip()
+        if txt:
+            history_lines.append(f"{role}: {txt[:240]}")
+    history_block = "\n".join(history_lines) if history_lines else "(none)"
+    return (
+        f"{QA_SYSTEM_INSTRUCTIONS}\n\n"
+        f"Live v4 snapshot JSON:\n{json.dumps(compact, separators=(',', ':'))}\n\n"
+        f"Recent chat:\n{history_block}\n\n"
+        f"Trader question: {question.strip()}\n"
+    )
+
+
+def _deterministic_qa_answer(
+    question: str,
+    payload: dict | None,
+    deterministic_call: dict | None,
+) -> str:
+    """Build a grounded, deterministic v4 answer when CLI is unavailable or disabled."""
+    p = payload or {}
+    call = deterministic_call or {}
+    symbol = p.get("symbol") or "NIFTYFUT"
+    action = call.get("action") or "DO WAIT"
+    ltp = p.get("ltp")
+    ltp_txt = f"{float(ltp):,.1f}" if ltp is not None else "-"
+    vwap = (p.get("vwap_profile") or {}).get("vwap")
+    vwap_txt = f"{float(vwap):,.1f}" if vwap is not None else "-"
+    breadth = p.get("breadth") or {}
+    green = breadth.get("green", 0)
+    total_b = breadth.get("total", 10)
+    basis = breadth.get("basis")
+    basis_txt = f"{basis}" if basis is not None else "-"
+    walls = p.get("nearest_walls") or {}
+    oc = p.get("options_walls") or {}
+    gw = (oc.get("gamma_walls") or {}) if isinstance(oc, dict) else {}
+    opt_put_wall = (oc.get("put_wall") if isinstance(oc, dict) else None) or gw.get("put_gamma_wall")
+    opt_call_wall = (oc.get("call_wall") if isinstance(oc, dict) else None) or gw.get("call_gamma_wall")
+    sup = opt_put_wall if opt_put_wall is not None else walls.get("support")
+    res = opt_call_wall if opt_call_wall is not None else walls.get("resistance")
+    dist_sup = walls.get("dist_sup") if opt_put_wall in (None, walls.get("support")) else None
+    dist_res = walls.get("dist_res") if opt_call_wall in (None, walls.get("resistance")) else None
+    opt_txt = call.get("groww_option_text") or "Groww option unavailable"
+    reason = call.get("reason") or "No active v4 trigger yet."
+    entry = call.get("entry")
+    stop = call.get("stop")
+    t1 = call.get("t1")
+
+    q = (question or "").lower()
+    demo_tag = " [DEMO]" if p.get("demo_mode") else ""
+    parts = [f"{symbol}{demo_tag} is {action} at LTP {ltp_txt} ({p.get('day_type') or 'RANGE'})."]
+    matched = False
+
+    if re.search(r"\b(walls?|puts?|calls?|supports?|resistances?|gamma)\b", q):
+        matched = True
+        sup_s = f"{sup} ({dist_sup} pts below)" if sup is not None and dist_sup is not None else str(sup or "-")
+        res_s = f"{res} ({dist_res} pts above)" if res is not None and dist_res is not None else str(res or "-")
+        wall_label = "Option-chain put wall" if opt_put_wall is not None else "Nearest futures support"
+        call_label = "call wall" if opt_call_wall is not None else "futures resistance"
+        parts.append(f"{wall_label}: {sup_s}; {call_label}: {res_s}.")
+    if re.search(r"\b(stops?|stoploss|sl|targets?|t1|t2|entry|entries|levels?|risk)\b", q):
+        matched = True
+        if entry is not None and stop is not None:
+            t1_txt = f"{float(t1):,.1f}" if t1 is not None else "-"
+            parts.append(f"Levels: Entry {float(entry):,.1f}, SL {float(stop):,.1f}, T1 {t1_txt} ({call.get('runner_mode') or 'FIXED_T2'}).")
+        else:
+            parts.append(f"No active entry levels yet; VWAP is {vwap_txt} and walls are {sup or '-'} / {res or '-'}.")
+    if re.search(r"\b(breadth|vwap|basis|oi|flow|delta)\b", q):
+        matched = True
+        parts.append(
+            f"VWAP is {vwap_txt}, breadth {green}/{total_b} green, basis {basis_txt}, "
+            f"OI 3m/15m {p.get('oi_3m', 0)}/{p.get('oi_15m', 0)}."
+        )
+    if re.search(r"\b(groww|options?|strikes?|ce|pe|lots?|premiums?)\b", q):
+        matched = True
+        parts.append(f"Groww pick: {opt_txt}.")
+    if not matched:
+        parts.append(
+            f"VWAP {vwap_txt}, breadth {green}/{total_b} green, walls {sup or '-'}/{res or '-'}. "
+            f"Reason: {reason} Groww: {opt_txt}."
+        )
+    return " ".join(parts)
 
 
 def _deterministic_text(deterministic_call: dict) -> str:
@@ -284,4 +391,57 @@ def enhance_setup_call(
         "skipped": False,
         "fallback_reason": err,
         "text": det_text,
+    }
+
+
+def answer_user_question(
+    question: str,
+    payload: dict | None = None,
+    deterministic_call: dict | None = None,
+    recent_messages: list[dict] | None = None,
+    config: BridgeConfig | None = None,
+    runner=None,
+    opener=None,
+    action_call: dict | None = None,
+) -> dict:
+    """Answer an interactive follow-up Nifty question using the configured CLI/API provider.
+
+    Routes through local `claude --print`, `codex exec -`, or `gemini --prompt` (or API providers)
+    grounded in live v4 state, and always falls back cleanly to a deterministic v4 answer.
+    """
+    cfg = config or BridgeConfig.from_env()
+    call = deterministic_call if deterministic_call is not None else action_call
+    det_answer = _deterministic_qa_answer(question, payload, call)
+
+    if cfg.provider == "none":
+        return {
+            "provider": "none",
+            "used_ai": False,
+            "fallback_reason": "provider_disabled",
+            "text": det_answer,
+        }
+
+    prompt = build_qa_prompt(question, payload, call, recent_messages=recent_messages)
+    if cfg.provider in ("claude", "codex", "gemini"):
+        ok, out, err = _invoke_cli_provider(cfg.provider, prompt, cfg, runner=runner)
+    elif cfg.provider == "anthropic_api":
+        ok, out, err = _invoke_anthropic_api(prompt, cfg, opener=opener)
+    elif cfg.provider == "openai_api":
+        ok, out, err = _invoke_openai_api(prompt, cfg, opener=opener)
+    else:
+        ok, out, err = False, "", f"unsupported_provider:{cfg.provider}"
+
+    if ok:
+        return {
+            "provider": cfg.provider,
+            "used_ai": True,
+            "fallback_reason": None,
+            "text": out,
+        }
+
+    return {
+        "provider": cfg.provider,
+        "used_ai": False,
+        "fallback_reason": err,
+        "text": det_answer,
     }

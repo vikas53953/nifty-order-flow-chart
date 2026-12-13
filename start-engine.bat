@@ -30,13 +30,18 @@ if /i "%MODE%"=="once" (
     %PY_CMD% engine\nifty_watch.py --once %2 %3 %4 %5 %6 %7 %8 %9
     goto :done
 )
+if /i "%MODE%"=="app" (
+    echo Starting NiftyBot v4 standalone Desktop App window at http://127.0.0.1:8765 ...
+    %PY_CMD% engine\nifty_watch.py --app %2 %3 %4 %5 %6 %7 %8 %9
+    goto :done
+)
 if /i "%MODE%"=="demo" (
-    echo Starting Nifty v4 local GUI in offline Demo mode at http://127.0.0.1:8765 ...
-    %PY_CMD% engine\nifty_watch.py --gui --demo %2 %3 %4 %5 %6 %7 %8 %9
+    echo Starting NiftyBot v4 in offline Demo mode at http://127.0.0.1:8765 ...
+    %PY_CMD% engine\nifty_watch.py --app --demo %2 %3 %4 %5 %6 %7 %8 %9
     goto :done
 )
 
-echo Starting Nifty v4 local GUI + 3-minute watcher at http://127.0.0.1:8765 ...
+echo Starting NiftyBot v4 local Web App + 3-minute watcher at http://127.0.0.1:8765 ...
 %PY_CMD% engine\nifty_watch.py --gui %*
 
 :done
