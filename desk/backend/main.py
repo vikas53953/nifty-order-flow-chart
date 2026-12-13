@@ -606,6 +606,7 @@ def create_desk_server(
         playbooks_dir=resolved_playbooks,
         sse_hub=sse_hub,
         daily_pnl_pts=daily_pnl_pts,
+        demo=demo,
     )
 
     effective_fetcher = tick_fetcher or (lambda: mcp_market_data.get_raw_tick(demo=demo))

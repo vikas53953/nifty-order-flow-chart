@@ -130,12 +130,14 @@ class DeskOrchestrator:
         playbooks_dir: str,
         sse_hub: SSEHub | None = None,
         daily_pnl_pts: float = 0.0,
+        demo: bool = False,
     ) -> None:
         self.db = db
         self.router = router
         self.playbooks_dir = os.path.abspath(playbooks_dir)
         self.sse_hub = sse_hub
         self.daily_pnl_pts = float(daily_pnl_pts)
+        self.demo = bool(demo)
         self._last_setup_signature: str | None = None
 
         os.makedirs(os.path.join(self.playbooks_dir, "bots"), exist_ok=True)
@@ -439,7 +441,7 @@ class DeskOrchestrator:
                     pass
 
             # Attach read-only MCP summaries (Global Pulse & Journal)
-            pulse = mcp_news_web.get_global_pulse(demo=False)
+            pulse = mcp_news_web.get_global_pulse(demo=self.demo)
             journal_sum = mcp_journal.get_journal_summary(db_path=self.db.db_path, include_benchmark=True)
             context_blocks.append(f"Global Pulse (display-only): {json.dumps(pulse, default=str)}")
             context_blocks.append(f"Journal summary: {json.dumps(journal_sum, default=str)}")
