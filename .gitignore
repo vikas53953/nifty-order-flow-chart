@@ -5,3 +5,10 @@ coverage/
 .DS_Store
 .env
 .env.*
+__pycache__/
+*.py[cod]
+engine/live_state.json
+engine/live_metrics_log.jsonl
+engine/trade_journal.csv
+engine/trade_journal_report.html
+

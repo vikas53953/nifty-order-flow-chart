@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nifty-v4-engine"
+version = "4.0.0"
+description = "Local Windows CLI, GUI dashboard, and Claude subscription bridge for the Nifty Futures Order-Flow v4 Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+nifty-watch = "nifty_watch:main"
+nifty-gui = "web_ui:main"
+
+[tool.setuptools]
+py-modules = [
+  "live_engine",
+  "journal",
+  "alerts",
+  "claude_bridge",
+  "nifty_watch",
+  "web_ui",
+]

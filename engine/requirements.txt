@@ -1,0 +1,4 @@
+# Nifty Futures v4 Local Engine — Zero-friction stdlib-first setup.
+# No external pip packages are required on Python 3.10+.
+# Every module (live_engine, journal, nifty_watch, claude_bridge, alerts, web_ui)
+# runs purely on the Python standard library.
