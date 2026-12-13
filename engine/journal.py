@@ -266,13 +266,37 @@ def read_journal(csv_path=JOURNAL_CSV):
         return list(csv.DictReader(f))
 
 
+_CSV_TEXT_FIELDS = frozenset({
+    "trade_id",
+    "symbol",
+    "option_contract",
+    "setup_tag",
+    "mistake_tag",
+    "engine_version",
+    "outcome",
+    "notes",
+})
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(key, val):
+    if val is None:
+        return ""
+    if key in _CSV_TEXT_FIELDS:
+        s = str(val)
+        if s and (s[0] in _CSV_FORMULA_PREFIXES or s.lstrip(" ")[0:1] in _CSV_FORMULA_PREFIXES):
+            return "'" + s
+        return s
+    return val
+
+
 def write_journal(rows, csv_path=JOURNAL_CSV):
     os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
         writer.writeheader()
         for r in rows:
-            clean = {k: r.get(k, "") for k in FIELDNAMES}
+            clean = {k: _sanitize_csv_cell(k, r.get(k, "")) for k in FIELDNAMES}
             writer.writerow(clean)
 
 
