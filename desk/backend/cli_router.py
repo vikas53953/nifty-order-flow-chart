@@ -356,14 +356,40 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
     stripped = (stdout or "").strip()
     if not stripped:
         return ""
-    direct = _try_parse_json_object(stripped)
-    if direct is not None:
-        if "result" in direct and isinstance(direct["result"], str):
-            return direct["result"]
-        return stripped
-    # If NDJSON, prefer Codex item.completed agent_message events and skip pure metadata events
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     metadata_types = {"turn.completed", "turn.started", "thread.started", "item.started"}
+    codex_event_types = metadata_types | {"item.completed"}
+
+    # Check single-JSON output first (strict json.loads so multi-line NDJSON isn't truncated to line 1)
+    try:
+        whole = json.loads(stripped)
+        if isinstance(whole, dict) and whole.get("type") not in codex_event_types:
+            if "result" in whole and isinstance(whole["result"], str):
+                return whole["result"]
+            return stripped
+    except Exception:
+        pass
+
+    # If multi-line NDJSON contains Codex stream events, extract the final agent_message event
+    is_codex_ndjson = False
+    if len(lines) > 1:
+        for ln in lines:
+            try:
+                probe = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(probe, dict) and probe.get("type") in codex_event_types:
+                is_codex_ndjson = True
+                break
+
+    if not is_codex_ndjson:
+        direct = _try_parse_json_object(stripped)
+        if direct is not None and direct.get("type") not in codex_event_types:
+            if "result" in direct and isinstance(direct["result"], str):
+                return direct["result"]
+            return stripped
+
+    # NDJSON fallback: prefer Codex item.completed agent_message events and skip pure metadata events
     for ln in reversed(lines):
         obj = _try_parse_json_object(ln)
         if obj is None:
