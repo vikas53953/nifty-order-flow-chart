@@ -351,6 +351,11 @@ def _parse_claude_output(stdout: str) -> dict[str, Any]:
     }
 
 
+def _is_event_type(obj: dict[str, Any], event_types: set[str]) -> bool:
+    etype = obj.get("type")
+    return isinstance(etype, str) and etype in event_types
+
+
 def _parse_codex_or_gemini_output(stdout: str) -> str:
     """Extract final text/JSON from Codex --json NDJSON or Gemini -p output."""
     stripped = (stdout or "").strip()
@@ -363,7 +368,7 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
     # Check single-JSON output first (strict json.loads so multi-line NDJSON isn't truncated to line 1)
     try:
         whole = json.loads(stripped)
-        if isinstance(whole, dict) and whole.get("type") not in codex_event_types:
+        if isinstance(whole, dict) and not _is_event_type(whole, codex_event_types):
             if "result" in whole and isinstance(whole["result"], str):
                 return whole["result"]
             return stripped
@@ -378,13 +383,13 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
                 probe = json.loads(ln)
             except Exception:
                 continue
-            if isinstance(probe, dict) and probe.get("type") in codex_event_types:
+            if isinstance(probe, dict) and _is_event_type(probe, codex_event_types):
                 is_codex_ndjson = True
                 break
 
     if not is_codex_ndjson:
         direct = _try_parse_json_object(stripped)
-        if direct is not None and direct.get("type") not in codex_event_types:
+        if direct is not None and not _is_event_type(direct, codex_event_types):
             if "result" in direct and isinstance(direct["result"], str):
                 return direct["result"]
             return stripped
@@ -394,10 +399,9 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
         obj = _try_parse_json_object(ln)
         if obj is None:
             continue
-        etype = obj.get("type")
-        if etype in metadata_types:
+        if _is_event_type(obj, metadata_types):
             continue
-        if etype == "item.completed" and isinstance(obj.get("item"), dict):
+        if obj.get("type") == "item.completed" and isinstance(obj.get("item"), dict):
             item = obj["item"]
             if item.get("type") == "agent_message":
                 for key in ("text", "content"):
