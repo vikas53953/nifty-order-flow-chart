@@ -6,7 +6,13 @@ import os
 import re
 from typing import Any
 
-from desk.backend.cli_router import CLIFailoverRouter, VALID_CLIS
+from desk.backend.cli_router import (
+    CLIFailoverRouter,
+    RECENT_TURNS_WINDOW,
+    VALID_CLIS,
+    build_intraday_session_memory,
+    infer_active_trade_from_messages,
+)
 from desk.backend.db import DeskDB
 from desk.backend.security import evaluate_safety_banners
 from desk.backend.sse_hub import SSEHub
@@ -15,6 +21,27 @@ from desk.windows.toast_notifier import send_toast
 
 PROTECTED_BOT_IDS = frozenset({"cos", "nifty"})
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+_REPO_PLAYBOOKS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "playbooks"
+)
+
+
+def _load_default_nifty_playbook() -> str:
+    bundled = os.path.join(_REPO_PLAYBOOKS_DIR, "nifty.md")
+    if os.path.isfile(bundled):
+        with open(bundled, encoding="utf-8") as fh:
+            return fh.read()
+    return (
+        "# Nifty Bot — Editable Trading Playbook (v4 Pure AI-First)\n\n"
+        "- Read the NIFTY futures chart (never spot) for bias, VWAP, and levels.\n"
+        "- Weekly options expire Tuesday; new weekly cycle opens Wednesday.\n"
+        "- Hard risk guidance: -60 pt daily loss lock, max 4 trades/day, min 1:1.5 R:R, 2SD no-chase.\n"
+        "- Book 50% at T1, move runner to breakeven; on TREND_UP/TREND_DOWN days trail 15m low/high until 15:15 IST.\n"
+        "- Exit/BE after 15-20m wall stall before 14:30 IST; 14:24 IST absorption exit (lifted on Tuesday expiry gamma-blast).\n"
+        "- Respond with JSON: action_call, order_flow_read, setup_changed, card, tools_used, active_trade.\n"
+    )
+
 
 DEFAULT_BOT_SPECS: list[dict[str, Any]] = [
     {
@@ -41,15 +68,7 @@ DEFAULT_BOT_SPECS: list[dict[str, Any]] = [
         "active_loop_sec": 180,
         "mcp_servers": ["mcp_market_data", "mcp_journal"],
         "rel_md": "nifty.md",
-        "default_md": (
-            "# Nifty Bot — Editable Trading Playbook\n\n"
-            "- Read the NIFTY futures chart (never spot) for bias, VWAP, and levels.\n"
-            "- Weekly options expire Tuesday; new weekly cycle opens Wednesday.\n"
-            "- Minimum 1:1.5 R:R on every entry; no entry within 25 pts of a 100/500 option wall unless R:R >= 1.5.\n"
-            "- Book 50% at T1, move runner to breakeven; on TREND_UP/TREND_DOWN days trail 15m low/high until 3:15 PM.\n"
-            "- Always emit 2 messages: Message 1 = single action call + exact Groww 1-strike ITM CE/PE contract, LTP, lot cost; Message 2 = tape read + Order-Flow Card ONLY on setup change.\n"
-            "- Never stay silent on quiet 3-minute ticks: post DO WAIT visibly.\n"
-        ),
+        "default_md": _load_default_nifty_playbook(),
     },
     {
         "id": "bnf",
@@ -139,9 +158,17 @@ class DeskOrchestrator:
         self.daily_pnl_pts = float(daily_pnl_pts)
         self.demo = bool(demo)
         self._last_setup_signature: str | None = None
+        self._active_trade: dict[str, Any] | None = None
 
         os.makedirs(os.path.join(self.playbooks_dir, "bots"), exist_ok=True)
         self._seed_defaults()
+        found_state, saved_trade = self.db.get_state("nifty_active_trade")
+        if found_state:
+            self._active_trade = dict(saved_trade) if isinstance(saved_trade, dict) else None
+        else:
+            self._active_trade = infer_active_trade_from_messages(
+                self.db.get_messages("nifty", limit=200)
+            )
 
     def _seed_defaults(self) -> None:
         for spec in DEFAULT_BOT_SPECS:
@@ -288,13 +315,30 @@ class DeskOrchestrator:
             raise RuntimeError("Default 'nifty' bot is missing from registry.")
 
         playbook_md = self.get_playbook("nifty")["content"]
-        recent_turns = self.db.get_recent_turns("nifty", limit=6)
+        recent_turns = self.db.get_recent_turns("nifty", limit=RECENT_TURNS_WINDOW)
+        ts_ist = str(raw_snapshot.get("ts_ist") or "")
+        date_prefix = ts_ist[:10] if len(ts_ist) >= 10 and ts_ist[4:5] == "-" else None
+        today_ticks = self.db.list_today_tick_snapshots(date_prefix=date_prefix)
+        if not today_ticks or (
+            today_ticks[-1].get("ts_ist") != raw_snapshot.get("ts_ist")
+            or today_ticks[-1].get("fut_ltp") != raw_snapshot.get("fut_ltp")
+        ):
+            today_ticks = list(today_ticks) + [raw_snapshot]
+
+        session_memory = build_intraday_session_memory(
+            tick_snapshots=today_ticks,
+            messages=self.db.get_messages("nifty", limit=200),
+            daily_pnl_pts=pnl,
+            active_trade=self._active_trade,
+        )
         turn = self.router.run_turn(
             bot_id="nifty",
             playbook_md=playbook_md,
             recent_turns=recent_turns,
             user_prompt=json.dumps(raw_snapshot, default=str),
             preferred_cli=bot["preferred_cli"],
+            session_memory=session_memory,
+            response_schema="nifty_tick",
         )
 
         if turn["failover_notice"] and self.sse_hub is not None:
@@ -321,13 +365,29 @@ class DeskOrchestrator:
             or f"DO WAIT — {raw_snapshot.get('symbol', 'NIFTYFUT')} @ {raw_snapshot.get('fut_ltp')} | Groww Watch: {default_opt}"
         ).strip()
         tape_read = str(
-            parsed.get("tape_read")
+            parsed.get("order_flow_read")
+            or parsed.get("tape_read")
             or parsed.get("text")
             or f"3m tape update at {raw_snapshot.get('ts_ist', '')}: VWAP {raw_snapshot.get('vwap')}."
         ).strip()
-        tool_calls = parsed.get("tool_calls")
-        if not isinstance(tool_calls, list):
-            tool_calls = ["mcp:groww_raw_tick"]
+        raw_tools = parsed.get("tools_used") if isinstance(parsed.get("tools_used"), list) else parsed.get("tool_calls")
+        tool_calls = list(raw_tools) if isinstance(raw_tools, list) else ["mcp:groww_raw_tick"]
+
+        trade_state_changed = False
+        if "active_trade" in parsed:
+            at_val = parsed.get("active_trade")
+            self._active_trade = dict(at_val) if isinstance(at_val, dict) else None
+            trade_state_changed = True
+        else:
+            inferred = infer_active_trade_from_messages(
+                [{"role": "assistant", "msg_kind": "action_call", "content_md": action_call}]
+            )
+            if action_call.upper().startswith("DO EXIT"):
+                self._active_trade = None
+                trade_state_changed = True
+            elif inferred is not None:
+                self._active_trade = inferred
+                trade_state_changed = True
 
         setup_changed = bool(parsed.get("setup_changed"))
         raw_card = parsed.get("card")
@@ -359,6 +419,8 @@ class DeskOrchestrator:
             tool_calls=tool_calls,
             card_json=card_to_attach,
         )
+        if trade_state_changed:
+            self.db.set_state("nifty_active_trade", self._active_trade)
 
         if self.sse_hub is not None:
             self.sse_hub.publish("message_created", {"bot_id": "nifty", "message": msg1})
@@ -397,7 +459,7 @@ class DeskOrchestrator:
             self.sse_hub.publish("message_created", {"bot_id": bot_id, "message": user_msg})
 
         playbook_md = self.get_playbook(bot_id)["content"]
-        recent_turns = self.db.get_recent_turns(bot_id, limit=6)
+        recent_turns = self.db.get_recent_turns(bot_id, limit=RECENT_TURNS_WINDOW)
         prompt = cleaned
         consulted_tools: list[str] = []
         if bot_id == "cos":
@@ -458,6 +520,7 @@ class DeskOrchestrator:
             recent_turns=recent_turns,
             user_prompt=prompt,
             preferred_cli=bot["preferred_cli"],
+            response_schema="chat",
         )
 
         if turn["failover_notice"] and self.sse_hub is not None:
@@ -478,7 +541,11 @@ class DeskOrchestrator:
             or turn["raw_text"]
             or "No response from local CLI."
         ).strip()
-        parsed_tools = parsed.get("tool_calls")
+        parsed_tools = (
+            parsed.get("tools_used")
+            if isinstance(parsed.get("tools_used"), list)
+            else parsed.get("tool_calls")
+        )
         tool_calls: list[str] = list(consulted_tools)
         if isinstance(parsed_tools, list):
             for t in parsed_tools:

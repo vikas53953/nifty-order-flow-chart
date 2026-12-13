@@ -87,6 +87,12 @@ class DeskDB:
                   recorded_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS desk_state (
+                  key TEXT PRIMARY KEY,
+                  value_json TEXT,
+                  updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_bot_id_id ON messages(bot_id, id);
                 """
             )
@@ -322,6 +328,43 @@ class DeskDB:
                 out.append(snap)
             return out
 
+    def list_today_tick_snapshots(
+        self,
+        date_prefix: str | None = None,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return intraday tick snapshots in chronological order (filtered by YYYY-MM-DD prefix if given)."""
+        with self._lock, self._connect() as conn:
+            if date_prefix:
+                rows = conn.execute(
+                    """
+                    SELECT id, raw_json FROM tick_snapshots
+                    WHERE ts_ist LIKE ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (f"{date_prefix}%", int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, raw_json FROM (
+                      SELECT id, raw_json FROM tick_snapshots
+                      ORDER BY id DESC
+                      LIMIT ?
+                    ) sub
+                    ORDER BY id ASC
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            out = []
+            for r in rows:
+                snap = json.loads(r["raw_json"])
+                snap["_id"] = r["id"]
+                out.append(snap)
+            return out
+
     def record_quota_event(
         self,
         provider: str,
@@ -348,3 +391,30 @@ class DeskDB:
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_state(self, key: str) -> tuple[bool, Any]:
+        """Return (found, decoded_value) from desk_state."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM desk_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return False, None
+            raw = row["value_json"]
+            return True, (json.loads(raw) if raw is not None else None)
+
+    def set_state(self, key: str, value: Any) -> None:
+        """Persist a JSON-serializable state value (including None) in desk_state."""
+        encoded = json.dumps(value) if value is not None else None
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO desk_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                  value_json = excluded.value_json,
+                  updated_at = excluded.updated_at
+                """,
+                (key, encoded, utc_now_iso()),
+            )

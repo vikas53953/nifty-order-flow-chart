@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 import time
@@ -17,6 +18,49 @@ PROVIDER_STATES = {
     "codex": "CODEX_FALLBACK",
     "gemini": "GEMINI_OVERFLOW",
 }
+
+RECENT_TURNS_WINDOW = 20
+MAX_COMPACT_TICK_HISTORY = 130
+
+NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON object (no surrounding prose) using this exact schema:
+{
+  "action_call": "Message 1 ONLY: single action call (DO LONG | DO SHORT | DO HOLD | SCALE OUT | MOVE STOP TO BE | DO EXIT | DO WAIT) with Entry/SL/T1/R:R + exact Groww 1-strike ITM CE/PE contract, live LTP, and lot cost.",
+  "order_flow_read": "Message 2 ONLY: concise supporting tape & order-flow read (VWAP, OI walls, breadth, v4 edge context).",
+  "setup_changed": true,
+  "setup_signature": "ACTION|BIAS|CONTRACT",
+  "tools_used": ["mcp:groww_raw_tick", "mcp:option_chain_oi"],
+  "active_trade": null,
+  "card": {
+    "setup": "SETUP CHANGED: <short label>",
+    "action": "DO LONG | DO SHORT | DO HOLD | SCALE OUT | MOVE STOP TO BE | DO EXIT | DO WAIT",
+    "groww_option": "Exact Groww 1-strike ITM CE/PE contract @ Rs <ltp> (Lot Rs <cost>)",
+    "absorption": "<wall / buyer-seller absorption read>",
+    "exhaustion": "<exhaustion / trapped-side read>",
+    "delta_flip": "<breadth / delta shift>",
+    "trapped_traders": "<who is trapped and where>",
+    "flow": "<option wall OI build/unwind + futures OI flow>",
+    "day_bias": "<TREND_UP | TREND_DOWN | RANGE | REVERSAL>",
+    "plan": "<entry, SL, T1 50% scale, BE/15m trail plan>",
+    "context": "<VWAP/SD, ORB, prior levels, v4 edge context>",
+    "direction": "LONG | SHORT | FLAT"
+  }
+}
+Rules:
+- Set "card": null whenever "setup_changed" is false.
+- When a trade is open (DO LONG / DO SHORT / DO HOLD / SCALE OUT / MOVE STOP TO BE), set "active_trade" to {"side": "LONG|SHORT", "entry": <num>, "sl": <num>, "t1": <num>, "t1_hit": <bool>, "trail_stop": <num|null>, "option_contract": "<str>"}; set "active_trade": null when flat or on DO EXIT.
+- Never omit "action_call", "order_flow_read", "setup_changed", "card", or "tools_used"."""
+
+CHAT_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON object:
+{
+  "text": "Short, warm plain-English answer (ASD/aviation style: clear verdict first, zero fluff).",
+  "tools_used": ["bot:nifty_bot", "mcp:journal_sql"]
+}"""
+
+_HHMM_RE = re.compile(r"\b(\d{2}:\d{2})(?::\d{2})?\b")
+_ACTION_PREFIX_RE = re.compile(
+    r"^\s*(DO\s+LONG|DO\s+SHORT|DO\s+HOLD|SCALE\s+OUT|MOVE\s+STOP\s+TO\s+BE|DO\s+EXIT|DO\s+WAIT)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_iso_epoch(iso_str: str | None) -> float | None:
@@ -34,26 +78,185 @@ def _parse_iso_epoch(iso_str: str | None) -> float | None:
         return None
 
 
+def _extract_hhmm(ts_ist: str | None) -> str:
+    if not ts_ist or not isinstance(ts_ist, str):
+        return ""
+    m = _HHMM_RE.search(ts_ist)
+    return m.group(1) if m else ""
+
+
+def _num(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if f > 0 else None
+    except Exception:
+        return None
+
+
+def infer_active_trade_from_messages(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Reconstruct latest open trade summary from chronological action_call messages."""
+    active: dict[str, Any] | None = None
+    for msg in messages or []:
+        if msg.get("role") != "assistant":
+            continue
+        kind = msg.get("msg_kind") or ""
+        if kind and kind != "action_call":
+            continue
+        text = str(msg.get("content_md") or msg.get("content") or "").strip()
+        m = _ACTION_PREFIX_RE.match(text)
+        if not m:
+            continue
+        action = re.sub(r"\s+", " ", m.group(1).upper())
+        if action == "DO EXIT":
+            active = None
+        elif action in ("DO LONG", "DO SHORT"):
+            side = "LONG" if "LONG" in action else "SHORT"
+            active = {
+                "side": side,
+                "status": action,
+                "last_action_call": text,
+                "entry_action_call": text,
+                "t1_hit": False,
+            }
+        elif action in ("DO HOLD", "SCALE OUT", "MOVE STOP TO BE"):
+            if active is None:
+                active = {
+                    "side": "UNKNOWN",
+                    "status": action,
+                    "last_action_call": text,
+                    "entry_action_call": text,
+                    "t1_hit": action in ("SCALE OUT", "MOVE STOP TO BE"),
+                }
+            else:
+                active = dict(active)
+                active["status"] = action
+                active["last_action_call"] = text
+                if action in ("SCALE OUT", "MOVE STOP TO BE"):
+                    active["t1_hit"] = True
+    return active
+
+
+def build_intraday_session_memory(
+    *,
+    tick_snapshots: list[dict[str, Any]],
+    messages: list[dict[str, Any]] | None = None,
+    daily_pnl_pts: float = 0.0,
+    active_trade: dict[str, Any] | None = None,
+    max_compact_ticks: int = MAX_COMPACT_TICK_HISTORY,
+) -> dict[str, Any]:
+    """Build full-day rolling intraday session context (pure factual memory, zero trade rules)."""
+    orb_high: float | None = None
+    orb_low: float | None = None
+    session_open: float | None = None
+    session_high: float | None = None
+    session_low: float | None = None
+    compact_lines: list[str] = []
+
+    for snap in tick_snapshots or []:
+        ts = str(snap.get("ts_ist") or "")
+        hhmm = _extract_hhmm(ts)
+        ltp = _num(snap.get("fut_ltp"))
+        hi = _num(snap.get("fut_high")) or ltp
+        lo = _num(snap.get("fut_low")) or ltp
+
+        if session_open is None and ltp is not None:
+            session_open = round(ltp, 2)
+        if hi is not None:
+            session_high = round(hi if session_high is None else max(session_high, hi), 2)
+        if lo is not None:
+            session_low = round(lo if session_low is None else min(session_low, lo), 2)
+
+        if "09:15" <= hhmm <= "09:30":
+            if hi is not None:
+                orb_high = round(hi if orb_high is None else max(orb_high, hi), 2)
+            if lo is not None:
+                orb_low = round(lo if orb_low is None else min(orb_low, lo), 2)
+
+        vwap = snap.get("vwap")
+        pcr = snap.get("atm_pcr")
+        cw = snap.get("call_wall")
+        pw = snap.get("put_wall")
+        breadth = snap.get("top10_breadth") or {}
+        b_green = breadth.get("green")
+        b_total = breadth.get("total", 10)
+        b_str = f"{b_green}/{b_total}" if b_green is not None else "n/a"
+        oi_3m = snap.get("fut_oi_3m")
+        oi_str = f" OI3m={oi_3m:+.0f}" if isinstance(oi_3m, (int, float)) else ""
+        compact_lines.append(
+            f"{hhmm or ts} | LTP={ltp} VWAP={vwap} PCR={pcr} CW={cw} PW={pw} B={b_str}{oi_str}"
+        )
+
+    effective_trade = active_trade if active_trade is not None else infer_active_trade_from_messages(messages or [])
+
+    return {
+        "ticks_today": len(tick_snapshots or []),
+        "session_open": session_open,
+        "orb_915_930": {"high": orb_high, "low": orb_low},
+        "session_range": {"high": session_high, "low": session_low},
+        "daily_pnl_pts": round(float(daily_pnl_pts), 2),
+        "active_trade": effective_trade,
+        "compact_tick_history": compact_lines[-max_compact_ticks:],
+    }
+
+
+def _format_session_memory(session_memory: dict[str, Any] | str | None) -> str:
+    if not session_memory:
+        return "(no intraday session memory yet)"
+    if isinstance(session_memory, str):
+        return session_memory.strip() or "(no intraday session memory yet)"
+
+    orb = session_memory.get("orb_915_930") or {}
+    srange = session_memory.get("session_range") or {}
+    trade = session_memory.get("active_trade")
+    ticks = session_memory.get("compact_tick_history") or []
+    lines = [
+        f"Ticks today: {session_memory.get('ticks_today', 0)} | Session Open: {session_memory.get('session_open')}",
+        f"ORB (09:15-09:30 IST): High={orb.get('high')} / Low={orb.get('low')}",
+        f"Session High/Low: High={srange.get('high')} / Low={srange.get('low')}",
+        f"Day P&L (pts): {session_memory.get('daily_pnl_pts', 0.0)}",
+        f"Active Trade State: {json.dumps(trade, default=str) if trade else 'FLAT (no open trade)'}",
+    ]
+    if ticks:
+        lines.append("Compact Intraday Tick History (chronological):")
+        lines.extend(f"  {ln}" for ln in ticks)
+    return "\n".join(lines)
+
+
 def _build_handoff_prompt(
     *,
     playbook_md: str,
     recent_turns: list[dict[str, Any]],
     user_prompt: str,
+    session_memory: dict[str, Any] | str | None = None,
+    response_schema: str | None = None,
 ) -> str:
     turns_lines: list[str] = []
-    for turn in (recent_turns or [])[-6:]:
+    for turn in (recent_turns or [])[-RECENT_TURNS_WINDOW:]:
         role = turn.get("role", "assistant")
+        kind = turn.get("msg_kind")
+        prefix = f"{role}:{kind}" if kind else str(role)
         content = turn.get("content_md") or turn.get("content") or ""
-        turns_lines.append(f"[{role}] {content}")
+        turns_lines.append(f"[{prefix}] {content}")
     turns_block = "\n".join(turns_lines) if turns_lines else "(no prior turns)"
-    return (
-        "=== PLAYBOOK (Editable Markdown) ===\n"
-        f"{playbook_md.strip()}\n\n"
-        "=== ROLLING SESSION MEMORY (Last 6 Turns) ===\n"
-        f"{turns_block}\n\n"
-        "=== CURRENT INPUT / RAW TICK ===\n"
-        f"{user_prompt}\n"
+
+    sections = [
+        "=== PLAYBOOK (Editable Markdown) ===\n" + playbook_md.strip(),
+    ]
+    if session_memory is not None:
+        sections.append(
+            "=== FULL-DAY INTRADAY SESSION MEMORY ===\n" + _format_session_memory(session_memory)
+        )
+    sections.append(
+        f"=== ROLLING SESSION MEMORY (Last {RECENT_TURNS_WINDOW} Turns) ===\n{turns_block}"
     )
+    if response_schema == "nifty_tick":
+        sections.append("=== REQUIRED JSON OUTPUT SCHEMA ===\n" + NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS)
+    elif response_schema == "chat":
+        sections.append("=== REQUIRED JSON OUTPUT SCHEMA ===\n" + CHAT_OUTPUT_SCHEMA_INSTRUCTIONS)
+    sections.append("=== CURRENT INPUT / RAW TICK ===\n" + user_prompt)
+    return "\n\n".join(sections) + "\n"
 
 
 def _try_parse_json_object(text: str) -> dict[str, Any] | None:
@@ -78,6 +281,16 @@ def _try_parse_json_object(text: str) -> dict[str, Any] | None:
                     return obj
             except Exception:
                 continue
+    # Handle leading/trailing prose around an embedded JSON object
+    brace_idx = stripped.find("{")
+    if brace_idx != -1:
+        decoder = json.JSONDecoder()
+        try:
+            obj, _end = decoder.raw_decode(stripped, brace_idx)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
     return None
 
 
@@ -138,27 +351,57 @@ def _parse_claude_output(stdout: str) -> dict[str, Any]:
     }
 
 
+def _is_event_type(obj: dict[str, Any], event_types: set[str]) -> bool:
+    etype = obj.get("type")
+    return isinstance(etype, str) and etype in event_types
+
+
 def _parse_codex_or_gemini_output(stdout: str) -> str:
     """Extract final text/JSON from Codex --json NDJSON or Gemini -p output."""
     stripped = (stdout or "").strip()
     if not stripped:
         return ""
-    direct = _try_parse_json_object(stripped)
-    if direct is not None:
-        if "result" in direct and isinstance(direct["result"], str):
-            return direct["result"]
-        return stripped
-    # If NDJSON, prefer Codex item.completed agent_message events and skip pure metadata events
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     metadata_types = {"turn.completed", "turn.started", "thread.started", "item.started"}
+    codex_event_types = metadata_types | {"item.completed"}
+
+    # Check single-JSON output first (strict json.loads so multi-line NDJSON isn't truncated to line 1)
+    try:
+        whole = json.loads(stripped)
+        if isinstance(whole, dict) and not _is_event_type(whole, codex_event_types):
+            if "result" in whole and isinstance(whole["result"], str):
+                return whole["result"]
+            return stripped
+    except Exception:
+        pass
+
+    # If multi-line NDJSON contains Codex stream events, extract the final agent_message event
+    is_codex_ndjson = False
+    if len(lines) > 1:
+        for ln in lines:
+            try:
+                probe = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(probe, dict) and _is_event_type(probe, codex_event_types):
+                is_codex_ndjson = True
+                break
+
+    if not is_codex_ndjson:
+        direct = _try_parse_json_object(stripped)
+        if direct is not None and not _is_event_type(direct, codex_event_types):
+            if "result" in direct and isinstance(direct["result"], str):
+                return direct["result"]
+            return stripped
+
+    # NDJSON fallback: prefer Codex item.completed agent_message events and skip pure metadata events
     for ln in reversed(lines):
         obj = _try_parse_json_object(ln)
         if obj is None:
             continue
-        etype = obj.get("type")
-        if etype in metadata_types:
+        if _is_event_type(obj, metadata_types):
             continue
-        if etype == "item.completed" and isinstance(obj.get("item"), dict):
+        if obj.get("type") == "item.completed" and isinstance(obj.get("item"), dict):
             item = obj["item"]
             if item.get("type") == "agent_message":
                 for key in ("text", "content"):
@@ -224,7 +467,8 @@ class CLIFailoverRouter:
         if provider == "codex":
             return ["codex", "exec", "--json"]
         if provider == "gemini":
-            return ["gemini", "-p", prompt]
+            # Pass prompt via stdin (`input=handoff_prompt`) to avoid Windows 8,191-char CLI arg overflow
+            return ["gemini", "-p", ""]
         raise ValueError(f"Unsupported CLI provider: {provider}")
 
     def get_health_snapshot(self) -> dict[str, Any]:
@@ -254,12 +498,25 @@ class CLIFailoverRouter:
         recent_turns: list[dict[str, Any]],
         user_prompt: str,
         preferred_cli: str = "claude",
+        session_memory: dict[str, Any] | str | None = None,
+        response_schema: str | None = None,
     ) -> dict[str, Any]:
         chain = self._chain_for(preferred_cli)
+        effective_memory = session_memory
+        if effective_memory is None and bot_id == "nifty":
+            ticks = self.db.list_today_tick_snapshots()
+            if ticks:
+                effective_memory = build_intraday_session_memory(
+                    tick_snapshots=ticks,
+                    messages=recent_turns,
+                )
+
         handoff_prompt = _build_handoff_prompt(
             playbook_md=playbook_md,
             recent_turns=recent_turns,
             user_prompt=user_prompt,
+            session_memory=effective_memory,
+            response_schema=response_schema,
         )
         now = self.clock_fn()
         bot = self.db.get_bot(bot_id)
@@ -281,7 +538,7 @@ class CLIFailoverRouter:
                 )
                 continue
 
-            # If recovering after resets_at, probe with a fresh session seeded by last 6 SQLite turns
+            # If recovering after resets_at, probe with a fresh session seeded by full-day memory + recent turns
             recovering = cooldown_until is not None and now >= cooldown_until
             use_session_id = None if recovering else (stored_session_id if provider == "claude" else None)
             cmd = self._build_command(provider, session_id=use_session_id, prompt=handoff_prompt)
