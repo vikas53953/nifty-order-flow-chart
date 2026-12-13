@@ -18,8 +18,8 @@ if exist "%PID_FILE%" (
     del /q "%PID_FILE%" >nul 2>nul
     echo Vikas AI Trading Desk stopped cleanly.
 ) else (
-    echo No PID file found at %PID_FILE%. Stopping any stray desk.backend.main processes...
-    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*desk.backend.main*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    echo No PID file found at %PID_FILE%. Stopping any stray desk.backend.main processes for this checkout...
+    powershell -NoProfile -Command "$pidPath = '%PID_FILE%'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*desk.backend.main*' -and $_.CommandLine -like ('*' + $pidPath + '*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     echo Done.
 )
 endlocal
