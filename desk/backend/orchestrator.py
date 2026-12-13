@@ -440,9 +440,14 @@ class DeskOrchestrator:
                 except Exception:
                     pass
 
-            # Attach read-only MCP summaries (Global Pulse & Journal)
+            # Attach read-only MCP summaries (Global Pulse & Journal with live P&L offset)
             pulse = mcp_news_web.get_global_pulse(demo=self.demo)
             journal_sum = mcp_journal.get_journal_summary(db_path=self.db.db_path, include_benchmark=True)
+            journal_sum["starting_pnl_offset_pts"] = self.daily_pnl_pts
+            journal_sum["effective_daily_pnl_pts"] = round(
+                self.daily_pnl_pts + float(journal_sum.get("today_net_pts", 0.0)),
+                2,
+            )
             context_blocks.append(f"Global Pulse (display-only): {json.dumps(pulse, default=str)}")
             context_blocks.append(f"Journal summary: {json.dumps(journal_sum, default=str)}")
             prompt = "\n\n".join(context_blocks)
