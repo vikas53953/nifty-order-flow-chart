@@ -148,15 +148,26 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
         if "result" in direct and isinstance(direct["result"], str):
             return direct["result"]
         return stripped
-    # If NDJSON, check last JSON line with result/text/content
+    # If NDJSON, prefer Codex item.completed agent_message events and skip pure metadata events
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    metadata_types = {"turn.completed", "turn.started", "thread.started", "item.started"}
     for ln in reversed(lines):
         obj = _try_parse_json_object(ln)
-        if obj is not None:
-            for key in ("result", "text", "message", "output"):
-                if isinstance(obj.get(key), str):
-                    return obj[key]
-            return ln
+        if obj is None:
+            continue
+        etype = obj.get("type")
+        if etype in metadata_types:
+            continue
+        if etype == "item.completed" and isinstance(obj.get("item"), dict):
+            item = obj["item"]
+            if item.get("type") == "agent_message":
+                for key in ("text", "content"):
+                    if isinstance(item.get(key), str) and item[key].strip():
+                        return item[key]
+        for key in ("result", "text", "message", "output"):
+            if isinstance(obj.get(key), str) and obj[key].strip():
+                return obj[key]
+        return ln
     return stripped
 
 
@@ -204,7 +215,7 @@ class CLIFailoverRouter:
         prompt: str,
     ) -> list[str]:
         if provider == "claude":
-            cmd = ["claude", "-p", "--output-format", "stream-json"]
+            cmd = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
             if session_id:
                 cmd.extend(["--resume", session_id])
             if self.mcp_config_path:
@@ -304,9 +315,14 @@ class CLIFailoverRouter:
             combined_err = f"{stderr}\n{stdout}".lower()
             is_rate_limit = bool(
                 (claude_parsed and claude_parsed["rate_limited"])
-                or "429" in combined_err
-                or "rate limit" in combined_err
-                or "too many requests" in combined_err
+                or (
+                    returncode != 0
+                    and (
+                        "429" in combined_err
+                        or "rate limit" in combined_err
+                        or "too many requests" in combined_err
+                    )
+                )
             )
 
             if returncode != 0 or is_rate_limit:
