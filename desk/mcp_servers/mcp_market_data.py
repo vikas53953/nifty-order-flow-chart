@@ -15,7 +15,32 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VikasDesk/3.0"
 _CACHE_LOCK = threading.RLock()
 _PREV_OC_MAP: dict[str, Any] = {}
 _LAST_VALID_OC: dict[str, Any] | None = None
+_LAST_VALID_OC_DATE: str | None = None
+_LAST_VALID_OC_EXPIRY: str | None = None
 _LAST_FUT_OI: float | None = None
+
+
+def _cached_oc_for_today(today_str: str) -> dict[str, Any] | None:
+    """Return cached option chain only if it is from today and not past expiry."""
+    global _LAST_VALID_OC, _LAST_VALID_OC_DATE, _LAST_VALID_OC_EXPIRY, _PREV_OC_MAP
+    with _CACHE_LOCK:
+        if _LAST_VALID_OC is None:
+            return None
+        if _LAST_VALID_OC_DATE != today_str:
+            _LAST_VALID_OC = None
+            _LAST_VALID_OC_DATE = None
+            _LAST_VALID_OC_EXPIRY = None
+            _PREV_OC_MAP = {}
+            return None
+        if _LAST_VALID_OC_EXPIRY and _LAST_VALID_OC_EXPIRY < today_str:
+            _LAST_VALID_OC = None
+            _LAST_VALID_OC_DATE = None
+            _LAST_VALID_OC_EXPIRY = None
+            _PREV_OC_MAP = {}
+            return None
+        cached = dict(_LAST_VALID_OC)
+        cached["stale_cache"] = True
+        return cached
 
 
 def list_tools() -> list[str]:
@@ -181,7 +206,7 @@ def get_raw_tick(
     if demo:
         return _demo_snapshot()
 
-    global _PREV_OC_MAP, _LAST_VALID_OC, _LAST_FUT_OI
+    global _PREV_OC_MAP, _LAST_VALID_OC, _LAST_VALID_OC_DATE, _LAST_VALID_OC_EXPIRY, _LAST_FUT_OI
 
     now_ist = _now_ist(now)
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -284,14 +309,14 @@ def get_raw_tick(
     except Exception as exc:
         errors.append(f"prior_structure: {type(exc).__name__}: {exc}")
 
-    # Groww option chain parsed using Spot (^NSEI) with last-valid cache for blank ticks
+    # Groww option chain parsed using Spot (^NSEI) with same-day, non-expired cache for blank ticks
     oc_summary: dict[str, Any] | None = None
     ref_fut = fut_ltp if fut_ltp is not None else (spot_ltp or 0.0)
     if oc_raw is not None and (spot_ltp or ref_fut > 0):
         try:
             with _CACHE_LOCK:
-                prev_oc = dict(_PREV_OC_MAP)
-            parsed_oc, new_oc_map, _exp = _le.parse_option_chain(
+                prev_oc = dict(_PREV_OC_MAP) if _LAST_VALID_OC_DATE == today_str else {}
+            parsed_oc, new_oc_map, exp_str = _le.parse_option_chain(
                 oc_raw, spot_ltp, ref_fut, prev_oc, now_ist, india_vix=india_vix_val
             )
             if parsed_oc is not None:
@@ -299,18 +324,15 @@ def get_raw_tick(
                 with _CACHE_LOCK:
                     _PREV_OC_MAP = new_oc_map
                     _LAST_VALID_OC = dict(parsed_oc)
+                    _LAST_VALID_OC_DATE = today_str
+                    _LAST_VALID_OC_EXPIRY = str(exp_str) if exp_str else None
             else:
-                with _CACHE_LOCK:
-                    if _LAST_VALID_OC is not None:
-                        oc_summary = dict(_LAST_VALID_OC)
-                        oc_summary["stale_cache"] = True
+                oc_summary = _cached_oc_for_today(today_str)
         except Exception as exc:
             errors.append(f"option_chain_parse: {type(exc).__name__}: {exc}")
+            oc_summary = _cached_oc_for_today(today_str)
     else:
-        with _CACHE_LOCK:
-            if _LAST_VALID_OC is not None:
-                oc_summary = dict(_LAST_VALID_OC)
-                oc_summary["stale_cache"] = True
+        oc_summary = _cached_oc_for_today(today_str)
 
     ce_leg = _empty_option_leg()
     pe_leg = _empty_option_leg()
@@ -333,11 +355,13 @@ def get_raw_tick(
         pe_leg = _pack_option_leg(gopts.get("short_pick"), oi_change=oc_summary.get("put_wall_day_chg"))
 
     top10_breadth = _build_top10_breadth(ydata)
+    option_chain_stale = bool(oc_summary.get("stale_cache")) if oc_summary else True
     feed_fresh = bool(fut_ltp is not None and fut_ltp > 0)
 
     return {
         "ts_ist": _now_ist_str(now_ist),
         "feed_fresh": feed_fresh,
+        "option_chain_stale": option_chain_stale,
         "symbol": active_symbol,
         "fut_ltp": fut_ltp,
         "fut_high": fut_high,
