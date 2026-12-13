@@ -181,12 +181,14 @@ def _deterministic_qa_answer(
     parts = [f"{symbol}{demo_tag} is {action} at LTP {ltp_txt} ({p.get('day_type') or 'RANGE'})."]
     matched = False
 
-    if re.search(r"\b(wall|walls|put|call|support|resistance|gamma)\b", q):
+    if re.search(r"\b(walls?|puts?|calls?|supports?|resistances?|gamma)\b", q):
         matched = True
         sup_s = f"{sup} ({dist_sup} pts below)" if sup is not None and dist_sup is not None else str(sup or "-")
         res_s = f"{res} ({dist_res} pts above)" if res is not None and dist_res is not None else str(res or "-")
-        parts.append(f"Option-chain put wall: {sup_s}; call wall: {res_s}.")
-    if re.search(r"\b(stop|sl|target|t1|entry|level|levels|risk)\b", q):
+        wall_label = "Option-chain put wall" if opt_put_wall is not None else "Nearest futures support"
+        call_label = "call wall" if opt_call_wall is not None else "futures resistance"
+        parts.append(f"{wall_label}: {sup_s}; {call_label}: {res_s}.")
+    if re.search(r"\b(stops?|stoploss|sl|targets?|t1|t2|entry|entries|levels?|risk)\b", q):
         matched = True
         if entry is not None and stop is not None:
             t1_txt = f"{float(t1):,.1f}" if t1 is not None else "-"
@@ -199,7 +201,7 @@ def _deterministic_qa_answer(
             f"VWAP is {vwap_txt}, breadth {green}/{total_b} green, basis {basis_txt}, "
             f"OI 3m/15m {p.get('oi_3m', 0)}/{p.get('oi_15m', 0)}."
         )
-    if re.search(r"\b(groww|option|options|strike|ce|pe|lot|premium)\b", q):
+    if re.search(r"\b(groww|options?|strikes?|ce|pe|lots?|premiums?)\b", q):
         matched = True
         parts.append(f"Groww pick: {opt_txt}.")
     if not matched:
