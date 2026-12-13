@@ -312,6 +312,7 @@ class DashboardContext:
         action_call = (cycle or {}).get("action_call")
         if payload is None and self.demo:
             payload = nifty_watch.make_demo_payload()
+            payload["demo_mode"] = True
             action_call = nifty_watch.evaluate_action_call(payload)
 
         cfg = self.bridge_cfg
@@ -344,6 +345,7 @@ class DashboardContext:
                 "provider": ans.get("provider"),
                 "used_ai": bool(ans.get("used_ai")),
                 "fallback_reason": ans.get("fallback_reason"),
+                "demo": bool((payload or {}).get("demo_mode")),
             },
         )
         return {
@@ -375,6 +377,9 @@ class DashboardContext:
                 self.last_error = None
 
             payload = cycle.get("payload") or {}
+            if use_demo:
+                payload["demo_mode"] = True
+            cycle["demo_mode"] = use_demo
             call = cycle.get("action_call") or {}
             ai = cycle.get("ai_bridge") or {}
             setup_changed = bool(cycle.get("setup_changed"))
@@ -393,6 +398,7 @@ class DashboardContext:
                     "signature": cycle.get("signature"),
                     "symbol": payload.get("symbol"),
                     "ltp": payload.get("ltp"),
+                    "demo": use_demo,
                 },
             )
 
@@ -421,6 +427,7 @@ class DashboardContext:
                     "used_ai": bool(ai.get("used_ai")),
                     "provider": ai.get("provider"),
                     "fallback_reason": ai.get("fallback_reason"),
+                    "demo": use_demo,
                 },
             )
 
@@ -884,6 +891,10 @@ function appendChatMessage(msg) {
   } else if (msg.kind === "bot_reply") {
     const prov = meta.used_ai ? `${meta.provider || "ai"} CLI` : "v4 deterministic";
     badge = `<span class="pill pill-blue">${esc(prov)}</span>`;
+  }
+
+  if (meta.demo) {
+    badge += `<span class="pill pill-caution">DEMO</span>`;
   }
 
   let bubbleCls = "bubble ";
