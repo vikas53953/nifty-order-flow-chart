@@ -1,0 +1,1230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vikas AI Trading Desk — Read-Only Multi-Bot Cockpit</title>
+  <style>
+    :root {
+      --bg-0: #080d16;
+      --bg-1: #0e1624;
+      --bg-2: #141f32;
+      --bg-3: #1b2942;
+      --border: #243654;
+      --border-hi: #34507d;
+      --text-0: #eef4ff;
+      --text-1: #b4c5e0;
+      --text-2: #768cae;
+      --emerald: #22c55e;
+      --emerald-bg: rgba(34, 197, 94, 0.14);
+      --rose: #f43f5e;
+      --rose-bg: rgba(244, 63, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --sky: #38bdf8;
+      --sky-bg: rgba(56, 189, 248, 0.14);
+      --indigo: #818cf8;
+      --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-0);
+      color: var(--text-0);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+    /* Top Aviation Telemetry Bar */
+    .topbar {
+      height: 52px;
+      background: linear-gradient(180deg, #111b2d 0%, #0c1422 100%);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px var(--emerald);
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      color: var(--text-1);
+      white-space: nowrap;
+    }
+    .pill-readonly {
+      background: rgba(56, 189, 248, 0.12);
+      border-color: rgba(56, 189, 248, 0.4);
+      color: var(--sky);
+    }
+    .pill-live {
+      background: var(--emerald-bg);
+      border-color: rgba(34, 197, 94, 0.4);
+      color: var(--emerald);
+    }
+    .pill-warn {
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: var(--amber);
+    }
+    .telemetry-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .telemetry-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+    }
+    .telemetry-label { color: var(--text-2); font-size: 10.5px; text-transform: uppercase; }
+    .telemetry-val { color: var(--text-0); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      color: var(--text-0);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--bg-3); border-color: var(--border-hi); }
+    .btn-primary {
+      background: #1d4ed8;
+      border-color: #3b82f6;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #2563eb; }
+    .btn-emerald {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #4ade80;
+    }
+    .btn-emerald:hover { background: rgba(34, 197, 94, 0.25); }
+
+    /* Non-blocking Safety Banners */
+    .banner-bar {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 16px;
+      background: rgba(244, 63, 94, 0.12);
+      border-bottom: 1px solid rgba(244, 63, 94, 0.4);
+      flex-shrink: 0;
+    }
+    .banner-bar.visible { display: flex; }
+    .banner-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #fecdd3;
+    }
+    .banner-badge {
+      background: var(--rose);
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      text-transform: uppercase;
+    }
+
+    /* 3-Column Cockpit Body */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Left Multi-Bot Sidebar */
+    #bot-sidebar {
+      width: 264px;
+      flex-shrink: 0;
+      background: var(--bg-1);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .sidebar-header {
+      padding: 12px 14px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+    }
+    .sidebar-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-2);
+    }
+    .bot-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .bot-item {
+      padding: 10px 11px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: rgba(20, 31, 50, 0.55);
+      cursor: pointer;
+      transition: all 0.14s;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .bot-item:hover {
+      background: var(--bg-2);
+      border-color: var(--border);
+    }
+    .bot-item.active {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.15), rgba(29, 78, 216, 0.18));
+      border-color: rgba(56, 189, 248, 0.55);
+    }
+    .bot-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .bot-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text-0);
+    }
+    .bot-role {
+      font-size: 11.5px;
+      color: var(--text-2);
+    }
+    .bot-cli-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--bg-0);
+      border: 1px solid var(--border);
+      color: var(--sky);
+      text-transform: uppercase;
+    }
+    .sidebar-failover {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(8, 13, 22, 0.55);
+    }
+    .failover-chain {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .cli-chip {
+      padding: 3px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      color: var(--text-1);
+    }
+    .cli-chip.active {
+      border-color: var(--emerald);
+      background: var(--emerald-bg);
+      color: var(--emerald);
+      font-weight: 700;
+    }
+    .cli-chip.cooling {
+      border-color: var(--amber);
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+
+    /* Center Live Stream Pane */
+    .center-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: radial-gradient(circle at top right, rgba(29, 78, 216, 0.08), transparent 45%), var(--bg-0);
+    }
+    .chat-header {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(14, 22, 36, 0.75);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .chat-bot-title {
+      font-weight: 700;
+      font-size: 14.5px;
+    }
+    .chat-bot-sub {
+      font-size: 11.5px;
+      color: var(--text-2);
+    }
+    .quick-qa-bar {
+      padding: 8px 18px;
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      border-bottom: 1px solid rgba(36, 54, 84, 0.6);
+      flex-shrink: 0;
+    }
+    .quick-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-1);
+      color: var(--text-1);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .quick-chip:hover {
+      border-color: var(--sky);
+      color: var(--text-0);
+    }
+    #chat-stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg-card {
+      max-width: 860px;
+      border-radius: 11px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      background: var(--bg-1);
+    }
+    .msg-card.user {
+      align-self: flex-end;
+      background: rgba(29, 78, 216, 0.22);
+      border-color: rgba(59, 130, 246, 0.45);
+    }
+    .msg-card.action_call {
+      border-left: 4px solid var(--emerald);
+      background: linear-gradient(90deg, rgba(34, 197, 94, 0.12), var(--bg-1) 60%);
+    }
+    .msg-card.action_call.short {
+      border-left-color: var(--rose);
+      background: linear-gradient(90deg, rgba(244, 63, 94, 0.13), var(--bg-1) 60%);
+    }
+    .msg-card.action_call.wait {
+      border-left-color: var(--amber);
+      background: linear-gradient(90deg, rgba(245, 158, 11, 0.12), var(--bg-1) 60%);
+    }
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 11px;
+      color: var(--text-2);
+    }
+    .msg-sender {
+      font-weight: 700;
+      color: var(--text-1);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .msg-body {
+      font-size: 13.5px;
+      color: var(--text-0);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg-card.action_call .msg-body {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .tool-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .tool-pill {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(129, 140, 248, 0.14);
+      border: 1px solid rgba(129, 140, 248, 0.35);
+      color: #c7d2fe;
+    }
+
+    /* Visual Order-Flow Infographic Card */
+    .of-card {
+      margin-top: 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: linear-gradient(180deg, #111f36 0%, #0b1424 100%);
+      overflow: hidden;
+    }
+    .of-card-head {
+      padding: 9px 12px;
+      background: rgba(56, 189, 248, 0.14);
+      border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.03em;
+      color: var(--sky);
+    }
+    .of-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      padding: 10px 12px;
+    }
+    .of-cell {
+      background: rgba(8, 13, 22, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 9px;
+    }
+    .of-cell.full { grid-column: span 2; }
+    .of-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-2);
+      margin-bottom: 2px;
+    }
+    .of-val {
+      font-size: 12px;
+      color: var(--text-0);
+      font-weight: 500;
+    }
+
+    /* Composer */
+    .composer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-1);
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    #chat-input {
+      flex: 1;
+      background: var(--bg-0);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text-0);
+      padding: 10px 12px;
+      font-family: var(--sans);
+      font-size: 13.5px;
+      outline: none;
+    }
+    #chat-input:focus { border-color: var(--sky); }
+
+    /* Collapsible Right Desk Drawer */
+    #right-drawer {
+      width: 390px;
+      flex-shrink: 0;
+      background: var(--bg-1);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      transition: width 0.18s ease;
+    }
+    #right-drawer.collapsed {
+      width: 0;
+      border-left: none;
+      overflow: hidden;
+    }
+    .drawer-tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-0);
+      padding: 6px 6px 0;
+      gap: 4px;
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .drawer-tab {
+      border: 1px solid transparent;
+      border-bottom: none;
+      background: transparent;
+      color: var(--text-2);
+      padding: 7px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-radius: 7px 7px 0 0;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .drawer-tab.active {
+      background: var(--bg-1);
+      border-color: var(--border);
+      color: var(--sky);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+    }
+    .drawer-panel { display: none; }
+    .drawer-panel.active { display: block; }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .kv-box {
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .kv-k { font-size: 10px; text-transform: uppercase; color: var(--text-2); }
+    .kv-v { font-family: var(--mono); font-size: 13px; font-weight: 700; margin-top: 2px; }
+    .section-h {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--text-2);
+      margin: 12px 0 6px;
+      font-weight: 700;
+    }
+    .playbook-editor {
+      width: 100%;
+      min-height: 300px;
+      background: var(--bg-0);
+      color: var(--text-0);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      resize: vertical;
+    }
+    table.desk-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+    }
+    table.desk-table th, table.desk-table td {
+      padding: 6px 6px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    table.desk-table th { color: var(--text-2); font-size: 10.5px; text-transform: uppercase; }
+    .pts-pos { color: var(--emerald); font-family: var(--mono); font-weight: 700; }
+    .pts-neg { color: var(--rose); font-family: var(--mono); font-weight: 700; }
+
+    /* + New Bot Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 8, 16, 0.75);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 440px;
+      max-width: 92vw;
+      background: var(--bg-1);
+      border: 1px solid var(--border-hi);
+      border-radius: 12px;
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+    }
+    .modal-title { font-size: 15px; font-weight: 700; margin-bottom: 12px; }
+    .form-field { margin-bottom: 11px; }
+    .form-field label {
+      display: block;
+      font-size: 11.5px;
+      color: var(--text-1);
+      margin-bottom: 4px;
+      font-weight: 600;
+    }
+    .form-field input, .form-field select {
+      width: 100%;
+      background: var(--bg-0);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      color: var(--text-0);
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .empty-state {
+      color: var(--text-2);
+      text-align: center;
+      margin: 48px auto;
+      max-width: 420px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-dot" id="sse-dot"></span>
+        <span class="brand-title">Vikas AI Trading Desk</span>
+        <span class="pill pill-readonly">READ-ONLY</span>
+        <span class="pill pill-live" id="active-cli-pill">CLAUDE_PRIMARY</span>
+      </div>
+      <div class="telemetry-group">
+        <div class="telemetry-item">
+          <span class="telemetry-label">NIFTY FUT</span>
+          <span class="telemetry-val" id="top-fut-ltp">25,945.0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">VWAP</span>
+          <span class="telemetry-val" id="top-vwap">25,928.0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">DAY P&amp;L</span>
+          <span class="telemetry-val" id="top-day-pnl">0.0 pts</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-emerald" id="run-tick-btn" type="button">Run 3m Tick</button>
+        <button class="btn" id="drawer-toggle" type="button">Desk Drawer</button>
+      </div>
+    </header>
+
+    <!-- Non-blocking Safety Banners -->
+    <div class="banner-bar" id="safety-banners"></div>
+
+    <!-- Main 3-Column Workspace -->
+    <div class="workspace">
+      <!-- Left Multi-Bot Sidebar -->
+      <aside id="bot-sidebar">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Multi-Bot Desk</span>
+          <button class="btn btn-primary" id="new-bot-btn" type="button">+ New Bot</button>
+        </div>
+        <div class="bot-list" id="bot-list"></div>
+        <div class="sidebar-failover">
+          <div class="sidebar-title">CLI Failover Health</div>
+          <div class="failover-chain" id="sidebar-failover-chain">
+            <span class="cli-chip active" data-cli="claude">Claude</span>
+            <span>&rarr;</span>
+            <span class="cli-chip" data-cli="codex">Codex</span>
+            <span>&rarr;</span>
+            <span class="cli-chip" data-cli="gemini">Gemini</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Chat & 2-Message Live Stream -->
+      <main class="center-pane">
+        <div class="chat-header">
+          <div>
+            <div class="chat-bot-title" id="active-bot-name">Nifty Bot</div>
+            <div class="chat-bot-sub" id="active-bot-sub">3m Live Futures &amp; Options · Pure AI-First (zero Python trade rules)</div>
+          </div>
+          <span class="pill" id="active-bot-cli">CLI: claude</span>
+        </div>
+
+        <div class="quick-qa-bar">
+          <button class="quick-chip" data-q="Why didn't you fade the 26,000 call wall?">Why didn't you fade the 26,000 call wall?</button>
+          <button class="quick-chip" data-q="Check live news right now — any RBI or global shock?">Check live news — any RBI shock?</button>
+          <button class="quick-chip" data-q="What if Claude hits its 5-hour cap right now?">What if Claude hits 429?</button>
+        </div>
+
+        <section id="chat-stream"></section>
+
+        <form class="composer" id="chat-form">
+          <input id="chat-input" type="text" placeholder="Ask the active bot or Chief of Staff..." autocomplete="off" />
+          <button class="btn btn-primary" id="chat-send" type="submit">Send</button>
+        </form>
+      </main>
+
+      <!-- Collapsible Right Desk Drawer (5 Tabs) -->
+      <aside id="right-drawer">
+        <div class="drawer-tabs">
+          <button class="drawer-tab active" data-tab="tape" type="button">Live Tape</button>
+          <button class="drawer-tab" data-tab="options" type="button">Groww CE/PE</button>
+          <button class="drawer-tab" data-tab="playbook" type="button">Playbook</button>
+          <button class="drawer-tab" data-tab="journal" type="button">Journal</button>
+          <button class="drawer-tab" data-tab="failover" type="button">Failover</button>
+        </div>
+        <div class="drawer-body">
+          <!-- Tab 1: Live Tape -->
+          <div class="drawer-panel active" id="panel-tape">
+            <div class="section-h">NIFTY Futures Raw Sensor</div>
+            <div class="kv-grid" id="tape-kv-grid"></div>
+            <div class="section-h">Display-Only Global Pulse (veto_weight = 0)</div>
+            <div class="kv-grid" id="global-pulse-grid"></div>
+          </div>
+
+          <!-- Tab 2: Groww CE/PE -->
+          <div class="drawer-panel" id="panel-options">
+            <div class="section-h">1-Strike ITM Weekly Options (Read-Only)</div>
+            <div id="groww-options-cards"></div>
+          </div>
+
+          <!-- Tab 3: Editable Playbook -->
+          <div class="drawer-panel" id="panel-playbook">
+            <div class="section-h" id="playbook-heading">Editable Playbook (nifty.md)</div>
+            <textarea class="playbook-editor" id="playbook-textarea"></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;">
+              <span id="playbook-status" style="font-size:11.5px;color:var(--text-2);">Active on next AI turn</span>
+              <button class="btn btn-primary" id="playbook-save-btn" type="button">Save Playbook</button>
+            </div>
+          </div>
+
+          <!-- Tab 4: Journal -->
+          <div class="drawer-panel" id="panel-journal">
+            <div class="section-h">Dec 9-11 Verified Benchmark</div>
+            <div class="kv-grid" id="journal-summary-grid"></div>
+            <table class="desk-table">
+              <thead>
+                <tr><th>Date</th><th>Dir</th><th>Pts</th><th>Note</th></tr>
+              </thead>
+              <tbody id="journal-trades-body"></tbody>
+            </table>
+          </div>
+
+          <!-- Tab 5: Failover -->
+          <div class="drawer-panel" id="panel-failover">
+            <div class="section-h">Local CLI Failover State</div>
+            <div class="kv-grid" id="failover-status-grid"></div>
+            <div class="section-h">Provider Quota Events</div>
+            <table class="desk-table">
+              <thead>
+                <tr><th>Provider</th><th>Status</th><th>Resets At</th></tr>
+              </thead>
+              <tbody id="failover-events-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- + New Bot Modal -->
+  <div class="modal-backdrop" id="new-bot-modal" aria-hidden="true">
+    <div class="modal-card">
+      <div class="modal-title">Create Custom Specialist Bot</div>
+      <form id="new-bot-form">
+        <div class="form-field">
+          <label for="nb-name">Bot Name</label>
+          <input id="nb-name" type="text" placeholder="e.g. Midcap Nifty Bot" required />
+        </div>
+        <div class="form-field">
+          <label for="nb-role">Role / Mandate</label>
+          <input id="nb-role" type="text" placeholder="e.g. Track midcap momentum & news shocks" />
+        </div>
+        <div class="form-field">
+          <label for="nb-cli">Preferred Local CLI</label>
+          <select id="nb-cli">
+            <option value="claude">Claude CLI (Primary)</option>
+            <option value="codex">Codex CLI</option>
+            <option value="gemini">Gemini CLI</option>
+          </select>
+        </div>
+        <div id="nb-error" style="color:var(--rose);font-size:12px;min-height:16px;"></div>
+        <div class="modal-actions">
+          <button class="btn" id="nb-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="nb-submit" type="submit">Create Bot</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const urlParams = new URLSearchParams(window.location.search);
+      const TOKEN = urlParams.get("token") || window.__DESK_BOOT_TOKEN__ || "";
+
+      const state = {
+        bots: [],
+        activeBotId: "nifty",
+        messagesByBot: {},
+        latestTick: null,
+        safetyBanners: [],
+      };
+
+      function authHeaders(extra) {
+        const h = Object.assign({}, extra || {});
+        if (TOKEN) h["Authorization"] = "Bearer " + TOKEN;
+        return h;
+      }
+
+      async function api(method, path, body) {
+        const opts = { method, headers: authHeaders(body !== undefined ? { "Content-Type": "application/json" } : {}) };
+        if (body !== undefined) opts.body = JSON.stringify(body);
+        const resp = await fetch(path, opts);
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+        return data;
+      }
+
+      function esc(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderBanners(banners) {
+        state.safetyBanners = banners || [];
+        const bar = document.getElementById("safety-banners");
+        if (!state.safetyBanners.length) {
+          bar.classList.remove("visible");
+          bar.innerHTML = "";
+          return;
+        }
+        bar.classList.add("visible");
+        bar.innerHTML = state.safetyBanners.map((b) =>
+          `<div class="banner-item"><span class="banner-badge">${esc(b.code)}</span><strong>${esc(b.title)}:</strong> <span>${esc(b.message)}</span></div>`
+        ).join("");
+      }
+
+      function renderBots() {
+        const list = document.getElementById("bot-list");
+        list.innerHTML = state.bots.map((b) => {
+          const active = b.id === state.activeBotId ? " active" : "";
+          const loopPill = b.active_loop_sec > 0 ? `<span class="pill pill-live" style="font-size:9.5px;padding:1px 6px;">3m LIVE</span>` : "";
+          return `
+            <div class="bot-item${active}" data-bot-id="${esc(b.id)}">
+              <div class="bot-row">
+                <span class="bot-name">${esc(b.name)}</span>
+                <span class="bot-cli-tag">${esc(b.preferred_cli)}</span>
+              </div>
+              <div class="bot-row">
+                <span class="bot-role">${esc(b.role || "Specialist")}</span>
+                ${loopPill}
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        list.querySelectorAll(".bot-item").forEach((el) => {
+          el.addEventListener("click", () => selectBot(el.dataset.botId));
+        });
+
+        const cur = state.bots.find((b) => b.id === state.activeBotId);
+        if (cur) {
+          document.getElementById("active-bot-name").textContent = cur.name;
+          document.getElementById("active-bot-sub").textContent = (cur.role || "Specialist") + " · Read-Only Local Desk";
+          document.getElementById("active-bot-cli").textContent = "CLI: " + cur.preferred_cli;
+        }
+      }
+
+      function renderOrderFlowCard(card) {
+        if (!card || typeof card !== "object") return "";
+        const rows = [
+          ["Action", card.action],
+          ["Direction", card.direction],
+          ["Groww Option", card.groww_option, true],
+          ["Absorption", card.absorption],
+          ["Exhaustion", card.exhaustion],
+          ["Delta Flip", card.delta_flip],
+          ["Trapped Traders", card.trapped_traders],
+          ["Flow", card.flow],
+          ["Day Bias", card.day_bias],
+          ["Context", card.context, true],
+          ["Plan", card.plan, true],
+        ];
+        return `
+          <div class="of-card">
+            <div class="of-card-head">
+              <span>${esc(card.setup || "SETUP CHANGED — ORDER-FLOW CARD")}</span>
+              <span>VISUAL CARD</span>
+            </div>
+            <div class="of-grid">
+              ${rows.map(([lbl, val, full]) => `
+                <div class="of-cell${full ? " full" : ""}">
+                  <div class="of-label">${esc(lbl)}</div>
+                  <div class="of-val">${esc(val || "—")}</div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      function renderMessages() {
+        const stream = document.getElementById("chat-stream");
+        const msgs = state.messagesByBot[state.activeBotId] || [];
+        if (!msgs.length) {
+          stream.innerHTML = `<div class="empty-state">No messages for this bot yet. Click <strong>Run 3m Tick</strong> or type a question below.</div>`;
+          return;
+        }
+        stream.innerHTML = msgs.map((m) => {
+          const isUser = m.role === "user";
+          let cls = isUser ? "user" : (m.msg_kind || "chat");
+          if (m.msg_kind === "action_call") {
+            const up = (m.content_md || "").toUpperCase();
+            if (up.includes("DO SHORT")) cls += " short";
+            else if (up.includes("DO WAIT")) cls += " wait";
+          }
+          const sender = isUser ? "Vikas" : (state.bots.find((b) => b.id === m.bot_id)?.name || m.bot_id);
+          const prov = m.provider_used ? `<span class="bot-cli-tag">${esc(m.provider_used)}</span>` : "";
+          const tools = Array.isArray(m.tool_calls) && m.tool_calls.length
+            ? `<div class="tool-pills">${m.tool_calls.map((t) => `<span class="tool-pill">${esc(t)}</span>`).join("")}</div>`
+            : "";
+          const cardHtml = m.card_json ? renderOrderFlowCard(m.card_json) : "";
+          const timeStr = (m.created_at || "").slice(11, 19);
+          return `
+            <article class="msg-card ${cls}">
+              <div class="msg-meta">
+                <span class="msg-sender">${esc(sender)} ${prov}</span>
+                <span>${esc(m.msg_kind)} · ${esc(timeStr)}</span>
+              </div>
+              <div class="msg-body">${esc(m.content_md)}</div>
+              ${tools}
+              ${cardHtml}
+            </article>
+          `;
+        }).join("");
+        stream.scrollTop = stream.scrollHeight;
+      }
+
+      function appendMessage(botId, msg) {
+        if (!state.messagesByBot[botId]) state.messagesByBot[botId] = [];
+        if (!state.messagesByBot[botId].some((x) => x.id === msg.id)) {
+          state.messagesByBot[botId].push(msg);
+        }
+        if (botId === state.activeBotId) renderMessages();
+      }
+
+      function renderTapeAndOptions(snap) {
+        if (!snap) return;
+        state.latestTick = snap;
+        document.getElementById("top-fut-ltp").textContent = Number(snap.fut_ltp || 0).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+        document.getElementById("top-vwap").textContent = Number(snap.vwap || 0).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+        const b = snap.top10_breadth || {};
+        const kv = [
+          ["Symbol", snap.symbol || "NIFTY26DECFUT"],
+          ["Futures LTP", snap.fut_ltp],
+          ["Spot LTP", snap.spot_ltp],
+          ["Basis", snap.basis],
+          ["VWAP", snap.vwap],
+          ["DPOC", snap.dpoc],
+          ["Call Wall", snap.call_wall],
+          ["Put Wall", snap.put_wall],
+          ["ATM PCR", snap.atm_pcr],
+          ["Top-10 Breadth", `${b.green ?? "—"}/${b.total ?? 10} Green`],
+        ];
+        document.getElementById("tape-kv-grid").innerHTML = kv.map(([k, v]) =>
+          `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`
+        ).join("");
+
+        const ce = snap.ce || {};
+        const pe = snap.pe || {};
+        document.getElementById("groww-options-cards").innerHTML = [
+          ["CALL (1-Strike ITM CE)", ce, "var(--emerald)"],
+          ["PUT (1-Strike ITM PE)", pe, "var(--rose)"],
+        ].map(([title, opt, color]) => `
+          <div class="kv-box" style="margin-bottom:10px;border-left:3px solid ${color};">
+            <div class="kv-k">${esc(title)}</div>
+            <div class="kv-v" style="color:${color};margin-bottom:6px;">${esc(opt.contract || "—")}</div>
+            <div style="font-family:var(--mono);font-size:12px;color:var(--text-1);">
+              LTP: Rs ${esc(opt.ltp ?? "—")} · Lot Cost: Rs ${esc(opt.lot_cost ?? "—")}<br/>
+              Delta: ${esc(opt.delta ?? "—")} · IV: ${esc(opt.iv ?? "—")}% · Theta: ${esc(opt.theta ?? "—")}
+            </div>
+          </div>
+        `).join("");
+      }
+
+      async function loadDrawerData() {
+        try {
+          const [tape, pulse, journal, failover] = await Promise.all([
+            api("GET", "/api/drawer/tape"),
+            api("GET", "/api/drawer/global_pulse"),
+            api("GET", "/api/drawer/journal"),
+            api("GET", "/api/drawer/failover"),
+          ]);
+          if (tape.latest) renderTapeAndOptions(tape.latest);
+          renderBanners(tape.safety_banners || []);
+          document.getElementById("top-day-pnl").textContent = `${Number(tape.daily_pnl_pts || 0).toFixed(1)} pts`;
+
+          document.getElementById("global-pulse-grid").innerHTML = [
+            ["Nasdaq Fut", `${pulse.nasdaq_fut?.change_pct ?? 0}%`],
+            ["India VIX", pulse.india_vix?.value ?? "—"],
+            ["USD/INR", pulse.usdinr?.value ?? "—"],
+            ["Veto Weight", `${pulse.veto_weight} (Display-Only)`],
+          ].map(([k, v]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("");
+
+          const s = journal.summary || {};
+          document.getElementById("journal-summary-grid").innerHTML = [
+            ["Benchmark Net", `+${s.benchmark_net_pts ?? 211.4} pts`],
+            ["Trades (W/L)", `${s.benchmark_trade_count ?? 8} (${s.benchmark_wins ?? 5}W/${s.benchmark_losses ?? 3}L)`],
+          ].map(([k, v]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("");
+
+          document.getElementById("journal-trades-body").innerHTML = (journal.trades || []).map((t) => `
+            <tr>
+              <td>${esc(t.date)}</td>
+              <td>${esc(t.dir)}</td>
+              <td class="${Number(t.pts) >= 0 ? "pts-pos" : "pts-neg"}">${Number(t.pts) >= 0 ? "+" : ""}${esc(t.pts)}</td>
+              <td>${esc(t.note)}</td>
+            </tr>
+          `).join("");
+
+          updateFailoverUI(failover);
+        } catch (err) {
+          console.error("Drawer load error:", err);
+        }
+      }
+
+      function updateFailoverUI(f) {
+        if (!f) return;
+        document.getElementById("active-cli-pill").textContent = f.state || "CLAUDE_PRIMARY";
+        document.querySelectorAll("#sidebar-failover-chain .cli-chip").forEach((chip) => {
+          const cli = chip.dataset.cli;
+          chip.classList.toggle("active", cli === f.active_provider);
+          chip.classList.toggle("cooling", f.providers?.[cli]?.status === "cooldown_429");
+        });
+        document.getElementById("failover-status-grid").innerHTML = [
+          ["Active CLI", (f.active_provider || "claude").toUpperCase()],
+          ["Router State", f.state || "CLAUDE_PRIMARY"],
+        ].map(([k, v]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("");
+
+        const evts = f.quota_events || [];
+        document.getElementById("failover-events-body").innerHTML = evts.length
+          ? evts.map((e) => `<tr><td>${esc(e.provider)}</td><td>${esc(e.status)}</td><td>${esc(e.resets_at || "—")}</td></tr>`).join("")
+          : `<tr><td colspan="3" style="color:var(--text-2);">No quota/failover events recorded.</td></tr>`;
+      }
+
+      async function loadPlaybook(botId) {
+        try {
+          const pb = await api("GET", `/api/playbook/${encodeURIComponent(botId)}`);
+          document.getElementById("playbook-heading").textContent = `Editable Playbook (${botId})`;
+          document.getElementById("playbook-textarea").value = pb.content || "";
+          document.getElementById("playbook-status").textContent = "Loaded from disk";
+        } catch (err) {
+          document.getElementById("playbook-status").textContent = "Error: " + err.message;
+        }
+      }
+
+      async function selectBot(botId) {
+        state.activeBotId = botId;
+        renderBots();
+        const data = await api("GET", `/api/bots/${encodeURIComponent(botId)}/messages`);
+        state.messagesByBot[botId] = data.messages || [];
+        renderMessages();
+        loadPlaybook(botId);
+      }
+
+      function connectSSE() {
+        const sseUrl = "/api/stream?token=" + encodeURIComponent(TOKEN);
+        const es = new EventSource(sseUrl);
+        es.addEventListener("tick_snapshot", (ev) => {
+          const d = JSON.parse(ev.data);
+          if (d.snapshot) renderTapeAndOptions(d.snapshot);
+        });
+        es.addEventListener("message_created", (ev) => {
+          const d = JSON.parse(ev.data);
+          if (d.bot_id && d.message) appendMessage(d.bot_id, d.message);
+        });
+        es.addEventListener("failover_notice", () => {
+          api("GET", "/api/drawer/failover").then(updateFailoverUI).catch(() => {});
+        });
+        es.addEventListener("safety_banner", (ev) => {
+          const b = JSON.parse(ev.data);
+          const next = state.safetyBanners.filter((x) => x.code !== b.code).concat([b]);
+          renderBanners(next);
+        });
+        es.onerror = () => {
+          document.getElementById("sse-dot").style.background = "var(--amber)";
+        };
+        es.onopen = () => {
+          document.getElementById("sse-dot").style.background = "var(--emerald)";
+        };
+      }
+
+      // Wire UI Controls
+      document.getElementById("drawer-toggle").addEventListener("click", () => {
+        document.getElementById("right-drawer").classList.toggle("collapsed");
+      });
+
+      document.querySelectorAll(".drawer-tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          document.querySelectorAll(".drawer-tab").forEach((t) => t.classList.remove("active"));
+          document.querySelectorAll(".drawer-panel").forEach((p) => p.classList.remove("active"));
+          tab.classList.add("active");
+          document.getElementById("panel-" + tab.dataset.tab).classList.add("active");
+        });
+      });
+
+      document.getElementById("run-tick-btn").addEventListener("click", async () => {
+        const btn = document.getElementById("run-tick-btn");
+        btn.disabled = true;
+        btn.textContent = "Running Tick...";
+        try {
+          const res = await api("POST", "/api/tick", {});
+          if (res.raw_snapshot) renderTapeAndOptions(res.raw_snapshot);
+          if (res.safety_banners) renderBanners(res.safety_banners);
+          if (state.activeBotId !== "nifty") await selectBot("nifty");
+          else (res.messages || []).forEach((m) => appendMessage("nifty", m));
+          loadDrawerData();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Run 3m Tick";
+        }
+      });
+
+      document.getElementById("chat-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const input = document.getElementById("chat-input");
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        try {
+          const res = await api("POST", `/api/bots/${encodeURIComponent(state.activeBotId)}/chat`, { message: text });
+          if (res.user_message) appendMessage(state.activeBotId, res.user_message);
+          if (res.bot_message) appendMessage(state.activeBotId, res.bot_message);
+        } catch (err) {
+          alert("Chat error: " + err.message);
+        }
+      });
+
+      document.querySelectorAll(".quick-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          document.getElementById("chat-input").value = chip.dataset.q;
+          document.getElementById("chat-form").requestSubmit();
+        });
+      });
+
+      document.getElementById("playbook-save-btn").addEventListener("click", async () => {
+        const content = document.getElementById("playbook-textarea").value;
+        const st = document.getElementById("playbook-status");
+        try {
+          await api("PUT", `/api/playbook/${encodeURIComponent(state.activeBotId)}`, { content });
+          st.textContent = "Saved — active on next AI turn";
+          st.style.color = "var(--emerald)";
+        } catch (err) {
+          st.textContent = "Error: " + err.message;
+          st.style.color = "var(--rose)";
+        }
+      });
+
+      // + New Bot Modal
+      const modal = document.getElementById("new-bot-modal");
+      document.getElementById("new-bot-btn").addEventListener("click", () => {
+        document.getElementById("nb-error").textContent = "";
+        modal.classList.add("open");
+        modal.setAttribute("aria-hidden", "false");
+        document.getElementById("nb-name").focus();
+      });
+      document.getElementById("nb-cancel").addEventListener("click", () => {
+        modal.classList.remove("open");
+        modal.setAttribute("aria-hidden", "true");
+      });
+      document.getElementById("new-bot-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("nb-error");
+        errEl.textContent = "";
+        try {
+          const res = await api("POST", "/api/bots", {
+            name: document.getElementById("nb-name").value,
+            role: document.getElementById("nb-role").value || "Custom Specialist",
+            preferred_cli: document.getElementById("nb-cli").value,
+            mcp_servers: ["mcp_market_data", "mcp_news_web"],
+          });
+          modal.classList.remove("open");
+          modal.setAttribute("aria-hidden", "true");
+          document.getElementById("nb-name").value = "";
+          document.getElementById("nb-role").value = "";
+          const listData = await api("GET", "/api/bots");
+          state.bots = listData.bots || [];
+          await selectBot(res.bot.id);
+        } catch (err) {
+          errEl.textContent = err.message;
+        }
+      });
+
+      async function boot() {
+        const listData = await api("GET", "/api/bots");
+        state.bots = listData.bots || [];
+        await selectBot("nifty");
+        await loadDrawerData();
+        connectSSE();
+      }
+      boot().catch((e) => console.error("Boot failed:", e));
+    })();
+  </script>
+</body>
+</html>

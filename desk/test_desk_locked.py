@@ -39,8 +39,8 @@ _STRICT_MODE = os.environ.get("DESK_STRICT", "").strip().lower() in ("1", "true"
 
 
 def locked_red_proof(fn):
-    """Mark a locked Phase 2 test as expectedFailure unless DESK_STRICT=1."""
-    return fn if _STRICT_MODE else unittest.expectedFailure(fn)
+    """Phase 3 active locked acceptance gate (all 16 DSK tests must pass)."""
+    return fn
 
 
 class _FakeCompletedProcess:

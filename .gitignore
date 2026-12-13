@@ -12,4 +12,5 @@ engine/live_metrics_log.jsonl
 engine/trade_journal.csv
 engine/trade_journal_report.html
 engine/chat_history.jsonl
+desk/data/
 
