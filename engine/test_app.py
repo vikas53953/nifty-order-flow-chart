@@ -289,9 +289,11 @@ class TestWebUIDashboardHTTP(unittest.TestCase):
         self.server.server_close()
         self.tmpdir.cleanup()
 
-    def _req(self, method, path, body=None):
+    def _req(self, method, path, body=None, extra_headers=None):
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -368,6 +370,69 @@ class TestWebUIDashboardHTTP(unittest.TestCase):
         self.assertEqual(st, 400)
         st, _ = self._req("GET", "/api/does-not-exist")
         self.assertEqual(st, 404)
+
+    def test_security_host_origin_and_csv_formula_and_engine_edge_fixes(self):
+        # SEC_0003: Untrusted Host header (DNS rebinding) blocked with 403
+        st, raw = self._req("GET", "/api/state", extra_headers={"Host": "evil.example.com"})
+        self.assertEqual(st, 403)
+        self.assertIn("untrusted_host", raw)
+
+        # SEC_0001: Cross-origin POST blocked with 403
+        st, raw = self._req("POST", "/api/risk-config", {"max_trades_per_day": 1}, extra_headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(st, 403)
+        self.assertIn("untrusted_origin", raw)
+
+        st, raw = self._req("POST", "/api/risk-config", {"max_trades_per_day": 1}, extra_headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+        self.assertIn("cross_site_request_blocked", raw)
+
+        # BUG_0001 + BUG_0003 + BUG_0004: Float OI + real live_engine active_trade keys + exit flags
+        p = nifty_watch.make_demo_payload()
+        p["oi_3m"] = 620.5
+        p["oi_15m"] = -142.3
+        p["trade_state"] = {
+            "active_trade": {
+                "direction": "SHORT",
+                "entry_price": 26000.0,
+                "stop_loss": 26030.0,
+                "t1_target": 25940.0,
+                "unrealized_pts": -31.0,
+            }
+        }
+        p["pro_flags"] = ["ACTIVE_TRADE_STOP_HIT (26031.0 >= 26030.0)"]
+        c_exit = nifty_watch.evaluate_action_call(p)
+        self.assertEqual(c_exit["action"], "DO EXIT")
+        self.assertEqual(c_exit["side"], "SHORT")
+        self.assertEqual(c_exit["entry"], 26000.0)
+        self.assertEqual(c_exit["t1"], 25940.0)
+        self.assertIn("Put", c_exit["groww_option_text"])
+
+        # BUG_0008: Duplicate scale_t1 rejected
+        st, _ = self._req("POST", "/api/trade/open", {"side": "LONG", "entry": 26000, "stop": 25970, "t1": 26050, "setup_tag": "=HYPERLINK(\"http://evil\")"})
+        self.assertEqual(st, 200)
+        st1, _ = self._req("POST", "/api/trade/scale-t1", {"price": 26050})
+        self.assertEqual(st1, 200)
+        st2, raw2 = self._req("POST", "/api/trade/scale-t1", {"price": 26080})
+        self.assertEqual(st2, 400)
+        self.assertIn("already scaled", raw2)
+
+        # BUG_0006: Overnight active trade preserved across midnight date change
+        next_day_state = eng.load_state("2099-01-01", state_file=self.state_file)
+        self.assertIsNotNone(next_day_state["trade_state"]["active_trade"])
+        self.assertEqual(next_day_state["trade_state"]["active_trade"]["entry_price"], 26000.0)
+
+        # BUG_0005: Rollover symbol mismatch skips cross-symbol evaluation
+        mismatched = eng.evaluate_active_trade(
+            next_day_state["trade_state"], ltp=26500.0, trail_15m=None, risk_cfg=eng.load_risk_config(self.risk_file), active_symbol="NIFTY27JANFUT"
+        )
+        self.assertTrue(any("ACTIVE_TRADE_SYMBOL_MISMATCH" in f for f in mismatched))
+
+        # SEC_0004: Formula prefix neutralized in CSV export on trade close
+        st_c, _ = self._req("POST", "/api/trade/close", {"price": 26090, "reason": "done"})
+        self.assertEqual(st_c, 200)
+        with open(self.csv_file, encoding="utf-8") as f:
+            csv_txt = f.read()
+        self.assertIn("'=HYPERLINK", csv_txt)
 
 
 if __name__ == "__main__":
