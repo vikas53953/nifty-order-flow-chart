@@ -610,10 +610,9 @@ def create_desk_server(
         demo=demo,
     )
 
-    effective_fetcher = tick_fetcher or (lambda: mcp_market_data.get_raw_tick(demo=demo))
     scheduler = RawTickScheduler(
         db=db,
-        fetch_raw_fn=effective_fetcher,
+        fetch_raw_fn=tick_fetcher,
         on_tick_ai_fn=lambda snap: orchestrator.handle_nifty_tick(
             snap,
             daily_pnl_pts=round(
@@ -623,6 +622,7 @@ def create_desk_server(
         ),
         interval_sec=180,
         sse_hub=sse_hub,
+        demo=demo,
     )
 
     shutdown_event = threading.Event()

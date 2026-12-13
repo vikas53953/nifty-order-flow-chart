@@ -1,22 +1,35 @@
-"""Read-only Market Data MCP server: raw Groww futures/option chain, Yahoo spot, VWAP/SD, Top-10 breadth."""
+"""Read-only Market Data MCP server: raw Groww futures/option chain, Yahoo spot/BNF/VIX, VWAP/SD, Top-10 breadth."""
 from __future__ import annotations
 
-import json
-import urllib.request
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
+
+from engine import live_engine as _le
 
 IST = timezone(timedelta(hours=5, minutes=30))
 LOT_SIZE = 65
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VikasDesk/3.0"
+
+_CACHE_LOCK = threading.RLock()
+_PREV_OC_MAP: dict[str, Any] = {}
+_LAST_VALID_OC: dict[str, Any] | None = None
+_LAST_FUT_OI: float | None = None
 
 
 def list_tools() -> list[str]:
     return ["get_raw_tick", "get_option_chain_oi", "get_top10_breadth"]
 
 
-def _now_ist_str() -> str:
-    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+def _now_ist(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(IST)
+    return now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+
+
+def _now_ist_str(now: datetime | None = None) -> str:
+    return _now_ist(now).strftime("%Y-%m-%d %H:%M:%S IST")
 
 
 def _demo_snapshot() -> dict[str, Any]:
@@ -27,10 +40,23 @@ def _demo_snapshot() -> dict[str, Any]:
         "feed_fresh": True,
         "symbol": "NIFTY26DECFUT",
         "fut_ltp": fut_ltp,
+        "fut_high": 25962.0,
+        "fut_low": 25884.0,
+        "fut_oi": 14250000.0,
+        "fut_oi_3m": 240.0,
+        "fut_volume": 124500,
+        "book_sell_buy_ratio": 0.78,
         "spot_ltp": spot_ltp,
+        "bank_nifty": {"price": 54120.5, "pct": 0.65},
+        "india_vix": {"price": 13.8, "pct": -1.2, "first_30m_pct": -0.4},
         "basis": round(fut_ltp - spot_ltp, 2),
         "vwap": 25928.0,
-        "sd_bands": {"plus_1sd": 25985.0, "minus_1sd": 25871.0},
+        "sd_bands": {
+            "plus_1sd": 25985.0,
+            "minus_1sd": 25871.0,
+            "plus_2sd": 26042.0,
+            "minus_2sd": 25814.0,
+        },
         "dpoc": 25930.0,
         "prior_levels": {"pdh": 26040.0, "pdl": 25810.0, "pdc": 25895.0},
         "atm_pcr": 1.18,
@@ -60,63 +86,314 @@ def _demo_snapshot() -> dict[str, Any]:
             "total": 10,
             "leaders": ["HDFCBANK +1.1%", "ICICIBANK +0.9%", "RELIANCE +0.8%", "SBIN +0.7%"],
         },
+        "fetch_errors": [],
     }
 
 
-def _fetch_yahoo_spot() -> float | None:
-    url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1m&range=1d"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _empty_option_leg() -> dict[str, Any]:
+    return {
+        "contract": None,
+        "ltp": None,
+        "lot_cost": None,
+        "delta": None,
+        "iv": None,
+        "theta": None,
+        "oi_change": None,
+    }
+
+
+def _pack_option_leg(pick: dict[str, Any] | None, oi_change: int | None = None) -> dict[str, Any]:
+    if not isinstance(pick, dict):
+        return _empty_option_leg()
+    return {
+        "contract": pick.get("name") or pick.get("contract"),
+        "groww_contract_id": pick.get("contract") or None,
+        "strike": pick.get("strike"),
+        "ltp": pick.get("ltp"),
+        "lot_cost": pick.get("lot_cost_inr"),
+        "delta": pick.get("delta"),
+        "iv": pick.get("iv_pct"),
+        "theta": pick.get("theta_day"),
+        "oi_change": oi_change,
+    }
+
+
+def _safe_future_result(
+    fut: Any,
+    label: str,
+    errors: list[str],
+    *,
+    timeout: float,
+    default: Any = None,
+) -> Any:
+    if fut is None:
+        return default
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        meta = data["chart"]["result"][0]["meta"]
-        price = meta.get("regularMarketPrice")
-        return float(price) if price is not None else None
-    except Exception:
-        return None
+        return fut.result(timeout=timeout)
+    except FuturesTimeoutError:
+        errors.append(f"{label}: timeout")
+        return default
+    except Exception as exc:
+        errors.append(f"{label}: {type(exc).__name__}: {exc}")
+        return default
 
 
-def get_raw_tick(*, demo: bool = False) -> dict[str, Any]:
-    """Fetch raw 3-minute market sensor numbers ONLY (zero trade or wake-gate rules)."""
+def _build_top10_breadth(ydata: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    green = 0
+    red = 0
+    movers: list[tuple[float, str]] = []
+    for sym, label, _weight in _le.TOP10:
+        row = ydata.get(sym)
+        if not row or row.get("pct") is None:
+            continue
+        pct = float(row["pct"])
+        if pct >= 0:
+            green += 1
+        else:
+            red += 1
+        sign = "+" if pct >= 0 else ""
+        movers.append((abs(pct), f"{label} {sign}{pct:.2f}%"))
+
+    if green == 0 and red == 0:
+        return {"green": None, "red": None, "total": len(_le.TOP10), "leaders": []}
+
+    movers.sort(key=lambda item: item[0], reverse=True)
+    return {
+        "green": green,
+        "red": red,
+        "total": len(_le.TOP10),
+        "leaders": [text for _mag, text in movers[:5]],
+    }
+
+
+def get_raw_tick(
+    *,
+    demo: bool = False,
+    now: datetime | None = None,
+    timeout_sec: float = 8.0,
+    fetchers: dict[str, Callable[..., Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch raw 3-minute market sensor numbers ONLY (zero trade or wake-gate rules).
+
+    Reuses the proven Groww + Yahoo fetchers in `engine/live_engine.py` in parallel and
+    degrades cleanly per endpoint on timeouts or HTTP errors without crashing.
+    """
     if demo:
         return _demo_snapshot()
 
-    spot = _fetch_yahoo_spot()
-    # Never fabricate futures, VWAP, option quotes, or breadth from demo data in live mode.
-    # Mark feed_fresh=False until live Groww futures + option-chain quotes are confirmed.
+    global _PREV_OC_MAP, _LAST_VALID_OC, _LAST_FUT_OI
+
+    now_ist = _now_ist(now)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    fmap = fetchers or {}
+
+    fn_futures_quote = fmap.get("fetch_futures_quote", _le.fetch_futures_quote)
+    fn_groww_candles = fmap.get("fetch_groww_candles", _le.fetch_groww_candles)
+    fn_option_chain = fmap.get("fetch_option_chain_raw", _le.fetch_option_chain_raw)
+    fn_yahoo = fmap.get("fetch_yahoo", _le.fetch_yahoo)
+
+    base_symbol = _le.current_month_futures_symbol(now_ist)
+    next_symbol = _le.next_month_futures_symbol(base_symbol)
+    yahoo_syms = ["^NSEI", "^NSEBANK", "^INDIAVIX"] + [s for s, _, _ in _le.TOP10]
+
+    errors: list[str] = []
+    ydata: dict[str, dict[str, Any]] = {}
+
+    ex = ThreadPoolExecutor(max_workers=16)
+    try:
+        fq_fut = ex.submit(fn_futures_quote, base_symbol)
+        next_fq_fut = ex.submit(fn_futures_quote, next_symbol) if next_symbol else None
+        oc_fut = ex.submit(fn_option_chain)
+        c1m_fut = ex.submit(fn_groww_candles, base_symbol, "daily", 1)
+        c5m_fut = ex.submit(fn_groww_candles, base_symbol, "weekly", 5)
+        yfuts = {ex.submit(fn_yahoo, sym): sym for sym in yahoo_syms}
+
+        curr_fq = _safe_future_result(fq_fut, "futures_quote", errors, timeout=timeout_sec, default=None)
+        next_fq = _safe_future_result(next_fq_fut, "next_futures_quote", errors, timeout=timeout_sec, default=None)
+        oc_raw = _safe_future_result(oc_fut, "option_chain", errors, timeout=timeout_sec, default=None)
+        candles_1m = _safe_future_result(c1m_fut, "groww_1m_candles", errors, timeout=timeout_sec, default=[]) or []
+        candles_5m_wk = _safe_future_result(c5m_fut, "groww_5m_weekly_candles", errors, timeout=timeout_sec, default=[]) or []
+
+        for fut, sym in yfuts.items():
+            res = _safe_future_result(fut, f"yahoo:{sym}", errors, timeout=timeout_sec, default=(sym, None))
+            if isinstance(res, tuple) and len(res) == 2 and res[1] is not None:
+                ydata[res[0]] = res[1]
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    # Auto-detect monthly futures rollover using Groww expiryDates when available
+    active_symbol = base_symbol
+    fq = curr_fq if isinstance(curr_fq, dict) else {}
+    exp_dates = ((oc_raw or {}).get("optionChain") or {}).get("expiryDetailsDto", {}).get("expiryDates") or []
+    try:
+        rollover = _le.detect_futures_rollover(
+            base_symbol,
+            fq,
+            now_ist,
+            next_fq=next_fq if isinstance(next_fq, dict) else None,
+            expiry_dates=exp_dates,
+            auto_mode=True,
+        )
+        active_symbol = rollover.get("active_symbol") or base_symbol
+        if rollover.get("auto_rolled") and isinstance(next_fq, dict):
+            fq = next_fq
+            try:
+                candles_1m = fn_groww_candles(active_symbol, "daily", 1) or candles_1m
+            except Exception as exc:
+                errors.append(f"rolled_1m_candles: {type(exc).__name__}: {exc}")
+            try:
+                candles_5m_wk = fn_groww_candles(active_symbol, "weekly", 5) or candles_5m_wk
+            except Exception as exc:
+                errors.append(f"rolled_5m_candles: {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        errors.append(f"rollover_detect: {type(exc).__name__}: {exc}")
+
+    raw_ltp = fq.get("ltp") if isinstance(fq, dict) else None
+    fut_ltp = round(float(raw_ltp), 2) if raw_ltp is not None and float(raw_ltp) > 0 else None
+    fut_high = round(float(fq["high"]), 2) if isinstance(fq, dict) and fq.get("high") else None
+    fut_low = round(float(fq["low"]), 2) if isinstance(fq, dict) and fq.get("low") else None
+    fut_oi = float(fq["openInterest"]) if isinstance(fq, dict) and fq.get("openInterest") is not None else None
+    fut_vol = int(fq["volume"]) if isinstance(fq, dict) and fq.get("volume") is not None else None
+    buy_q = float(fq.get("totalBuyQty") or 0) if isinstance(fq, dict) else 0.0
+    sell_q = float(fq.get("totalSellQty") or 0) if isinstance(fq, dict) else 0.0
+    book_ratio = round(sell_q / buy_q, 2) if buy_q > 0 else None
+
+    with _CACHE_LOCK:
+        fut_oi_3m = round(fut_oi - _LAST_FUT_OI, 1) if (fut_oi is not None and _LAST_FUT_OI is not None) else None
+        if fut_oi is not None:
+            _LAST_FUT_OI = fut_oi
+
+    spot_row = ydata.get("^NSEI") or {}
+    spot_ltp = round(float(spot_row["price"]), 2) if spot_row.get("price") is not None else None
+    bnf_row = ydata.get("^NSEBANK")
+    vix_row = ydata.get("^INDIAVIX")
+    india_vix_val = float(vix_row["price"]) if (vix_row and vix_row.get("price") is not None) else None
+    basis = round(fut_ltp - spot_ltp, 2) if (fut_ltp is not None and spot_ltp is not None) else None
+
+    # True session VWAP / SD / DPOC from real 1m Groww futures bars
+    vwap_info = None
+    try:
+        vwap_info, _day_bars = _le.compute_vwap_from_1m_bars(candles_1m, target_date=today_str)
+    except Exception as exc:
+        errors.append(f"vwap_calc: {type(exc).__name__}: {exc}")
+
+    # Prior-day structure (PDH, PDL, PDC, prior POC/VAH/VAL, Wed weekly open)
+    prior_struct = None
+    try:
+        prior_struct = _le.compute_prior_structure(candles_5m_wk, today_str)
+    except Exception as exc:
+        errors.append(f"prior_structure: {type(exc).__name__}: {exc}")
+
+    # Groww option chain parsed using Spot (^NSEI) with last-valid cache for blank ticks
+    oc_summary: dict[str, Any] | None = None
+    ref_fut = fut_ltp if fut_ltp is not None else (spot_ltp or 0.0)
+    if oc_raw is not None and (spot_ltp or ref_fut > 0):
+        try:
+            with _CACHE_LOCK:
+                prev_oc = dict(_PREV_OC_MAP)
+            parsed_oc, new_oc_map, _exp = _le.parse_option_chain(
+                oc_raw, spot_ltp, ref_fut, prev_oc, now_ist, india_vix=india_vix_val
+            )
+            if parsed_oc is not None:
+                oc_summary = parsed_oc
+                with _CACHE_LOCK:
+                    _PREV_OC_MAP = new_oc_map
+                    _LAST_VALID_OC = dict(parsed_oc)
+            else:
+                with _CACHE_LOCK:
+                    if _LAST_VALID_OC is not None:
+                        oc_summary = dict(_LAST_VALID_OC)
+                        oc_summary["stale_cache"] = True
+        except Exception as exc:
+            errors.append(f"option_chain_parse: {type(exc).__name__}: {exc}")
+    else:
+        with _CACHE_LOCK:
+            if _LAST_VALID_OC is not None:
+                oc_summary = dict(_LAST_VALID_OC)
+                oc_summary["stale_cache"] = True
+
+    ce_leg = _empty_option_leg()
+    pe_leg = _empty_option_leg()
+    atm_pcr = None
+    call_wall = None
+    put_wall = None
+    gamma_walls = None
+    straddle_range = None
+    skew_25d = None
+
+    if oc_summary:
+        atm_pcr = oc_summary.get("pcr_atm_zone")
+        call_wall = oc_summary.get("call_wall")
+        put_wall = oc_summary.get("put_wall")
+        gamma_walls = oc_summary.get("gamma_walls")
+        straddle_range = oc_summary.get("straddle_range")
+        skew_25d = oc_summary.get("skew_25d")
+        gopts = oc_summary.get("groww_options") or {}
+        ce_leg = _pack_option_leg(gopts.get("long_pick"), oi_change=oc_summary.get("call_wall_day_chg"))
+        pe_leg = _pack_option_leg(gopts.get("short_pick"), oi_change=oc_summary.get("put_wall_day_chg"))
+
+    top10_breadth = _build_top10_breadth(ydata)
+    feed_fresh = bool(fut_ltp is not None and fut_ltp > 0)
+
     return {
-        "ts_ist": _now_ist_str(),
-        "feed_fresh": False,
-        "symbol": "NIFTY26DECFUT",
-        "fut_ltp": None,
-        "spot_ltp": round(spot, 2) if spot is not None else None,
-        "basis": None,
-        "vwap": None,
-        "sd_bands": {"plus_1sd": None, "minus_1sd": None},
-        "dpoc": None,
-        "prior_levels": {"pdh": None, "pdl": None, "pdc": None},
-        "atm_pcr": None,
-        "call_wall": None,
-        "put_wall": None,
-        "ce": {
-            "contract": None,
-            "ltp": None,
-            "lot_cost": None,
-            "delta": None,
-            "iv": None,
-            "theta": None,
-            "oi_change": None,
+        "ts_ist": _now_ist_str(now_ist),
+        "feed_fresh": feed_fresh,
+        "symbol": active_symbol,
+        "fut_ltp": fut_ltp,
+        "fut_high": fut_high,
+        "fut_low": fut_low,
+        "fut_oi": fut_oi,
+        "fut_oi_3m": fut_oi_3m,
+        "fut_volume": fut_vol,
+        "book_sell_buy_ratio": book_ratio,
+        "spot_ltp": spot_ltp,
+        "spot_open": spot_row.get("open"),
+        "spot_prev_close": spot_row.get("prev_close"),
+        "spot_first_30m_pct": spot_row.get("first_30m_pct"),
+        "bank_nifty": (
+            {"price": bnf_row.get("price"), "pct": bnf_row.get("pct")}
+            if isinstance(bnf_row, dict)
+            else None
+        ),
+        "india_vix": (
+            {
+                "price": vix_row.get("price"),
+                "pct": vix_row.get("pct"),
+                "first_30m_pct": vix_row.get("first_30m_pct"),
+            }
+            if isinstance(vix_row, dict)
+            else None
+        ),
+        "basis": basis,
+        "vwap": vwap_info.get("vwap") if vwap_info else None,
+        "sd_bands": {
+            "plus_1sd": vwap_info.get("plus_1sd") if vwap_info else None,
+            "minus_1sd": vwap_info.get("minus_1sd") if vwap_info else None,
+            "plus_2sd": vwap_info.get("plus_2sd") if vwap_info else None,
+            "minus_2sd": vwap_info.get("minus_2sd") if vwap_info else None,
         },
-        "pe": {
-            "contract": None,
-            "ltp": None,
-            "lot_cost": None,
-            "delta": None,
-            "iv": None,
-            "theta": None,
-            "oi_change": None,
+        "dpoc": vwap_info.get("dpoc") if vwap_info else None,
+        "dvah": vwap_info.get("dvah") if vwap_info else None,
+        "dval": vwap_info.get("dval") if vwap_info else None,
+        "prior_levels": {
+            "pdh": prior_struct.get("pdh") if prior_struct else None,
+            "pdl": prior_struct.get("pdl") if prior_struct else None,
+            "pdc": prior_struct.get("pdc") if prior_struct else None,
+            "prior_poc": prior_struct.get("prior_poc") if prior_struct else None,
+            "prior_vah": prior_struct.get("prior_vah") if prior_struct else None,
+            "prior_val": prior_struct.get("prior_val") if prior_struct else None,
+            "wednesday_weekly_open": prior_struct.get("wednesday_weekly_open") if prior_struct else None,
         },
-        "top10_breadth": {"green": None, "red": None, "total": 10, "leaders": []},
+        "atm_pcr": atm_pcr,
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "gamma_walls": gamma_walls,
+        "straddle_range": straddle_range,
+        "skew_25d": skew_25d,
+        "ce": ce_leg,
+        "pe": pe_leg,
+        "top10_breadth": top10_breadth,
+        "fetch_errors": errors,
     }
 
 
@@ -129,6 +406,9 @@ def get_option_chain_oi(*, demo: bool = False) -> dict[str, Any]:
         "atm_pcr": snap["atm_pcr"],
         "call_wall": snap["call_wall"],
         "put_wall": snap["put_wall"],
+        "gamma_walls": snap.get("gamma_walls"),
+        "straddle_range": snap.get("straddle_range"),
+        "skew_25d": snap.get("skew_25d"),
         "ce": snap["ce"],
         "pe": snap["pe"],
     }

@@ -322,6 +322,43 @@ class DeskDB:
                 out.append(snap)
             return out
 
+    def list_today_tick_snapshots(
+        self,
+        date_prefix: str | None = None,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return intraday tick snapshots in chronological order (filtered by YYYY-MM-DD prefix if given)."""
+        with self._lock, self._connect() as conn:
+            if date_prefix:
+                rows = conn.execute(
+                    """
+                    SELECT id, raw_json FROM tick_snapshots
+                    WHERE ts_ist LIKE ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (f"{date_prefix}%", int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, raw_json FROM (
+                      SELECT id, raw_json FROM tick_snapshots
+                      ORDER BY id DESC
+                      LIMIT ?
+                    ) sub
+                    ORDER BY id ASC
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            out = []
+            for r in rows:
+                snap = json.loads(r["raw_json"])
+                snap["_id"] = r["id"]
+                out.append(snap)
+            return out
+
     def record_quota_event(
         self,
         provider: str,
