@@ -14,6 +14,8 @@ import argparse
 import datetime
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 import webbrowser
@@ -656,8 +658,53 @@ def format_terminal_output(cycle: dict) -> str:
     return "\n".join(lines)
 
 
+def launch_desktop_app(
+    url: str,
+    which_fn=None,
+    popen_fn=None,
+    browser_open_fn=None,
+) -> dict:
+    """Launch NiftyBot in a standalone Edge/Chrome --app window, falling back to browser."""
+    find_bin = which_fn or shutil.which
+    spawn = popen_fn or subprocess.Popen
+    open_browser = browser_open_fn or webbrowser.open
+
+    candidates = ("msedge", "chrome", "google-chrome", "chromium", "chromium-browser")
+    binary = None
+    for name in candidates:
+        found = find_bin(name)
+        if found:
+            binary = found
+            break
+
+    if binary is None and which_fn is None and os.name == "nt":
+        win_paths = (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        )
+        for path in win_paths:
+            if os.path.exists(path):
+                binary = path
+                break
+
+    if binary:
+        try:
+            spawn([binary, f"--app={url}"])
+            return {"ok": True, "mode": "desktop_app", "binary": binary, "url": url}
+        except Exception:
+            pass
+
+    try:
+        opened = bool(open_browser(url))
+    except Exception:
+        opened = False
+    return {"ok": opened, "mode": "browser_fallback", "binary": None, "url": url}
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Nifty Futures v4 Local 3-Minute Watcher CLI & GUI")
+    p = argparse.ArgumentParser(description="NiftyBot v4 Local 3-Minute Watcher CLI, Web & Desktop App")
     p.add_argument("--symbol", default="AUTO", help="Futures symbol or AUTO (default: AUTO)")
     p.add_argument("--interval", type=int, default=180, help="Refresh interval in seconds (default: 180)")
     p.add_argument("--once", action="store_true", help="Run a single tick and exit")
@@ -670,9 +717,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=list(claude_bridge.SUPPORTED_PROVIDERS),
         help="AI bridge provider (default: claude CLI subscription bridge)",
     )
-    p.add_argument("--gui", action="store_true", help="Start local browser GUI dashboard on http://127.0.0.1:8765")
+    p.add_argument("--gui", action="store_true", help="Start local NiftyBot web app on http://127.0.0.1:8765")
+    p.add_argument("--app", action="store_true", help="Start NiftyBot in standalone Edge/Chrome --app desktop window")
     p.add_argument("--port", type=int, default=8765, help="Web GUI port (default: 8765)")
-    p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in --gui mode")
+    p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser/window in --gui or --app mode")
     return p
 
 
@@ -681,16 +729,20 @@ def main(argv: list[str] | None = None) -> int:
     bridge_cfg = claude_bridge.BridgeConfig.from_env(provider=args.provider)
     alert_cfg = alerts.AlertConfig.from_env()
 
-    if args.gui:
+    if args.gui or args.app:
         import web_ui
 
         url = f"http://127.0.0.1:{args.port}"
-        print(f"Nifty v4 GUI running at {url} (interval {args.interval}s, AI provider: {bridge_cfg.provider})", flush=True)
+        mode_lbl = "Desktop App" if args.app else "Web App"
+        print(f"NiftyBot v4 {mode_lbl} running at {url} (interval {args.interval}s, AI provider: {bridge_cfg.provider})", flush=True)
         if not args.no_browser:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
+            if args.app:
+                launch_desktop_app(url)
+            else:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
         web_ui.serve_dashboard(
             host="127.0.0.1",
             port=args.port,
