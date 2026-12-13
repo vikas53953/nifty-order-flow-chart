@@ -57,7 +57,7 @@ def format_groww_option(opt: dict | None) -> str:
     ltp = opt.get("ltp")
     lot_cost = opt.get("lot_cost")
     grade = opt.get("quality_grade") or ""
-    cost_str = f" (Lot Rs {int(round(lot_cost)):,})" if lot_cost else ""
+    cost_str = f" (Lot Rs {int(float(lot_cost) + 0.5):,})" if lot_cost else ""
     ltp_str = f" @ {float(ltp):.1f}" if ltp is not None else ""
     grade_str = f" [{grade}]" if grade else ""
     return f"{name}{ltp_str}{cost_str}{grade_str}"
@@ -233,15 +233,26 @@ def evaluate_action_call(payload: dict) -> dict:
 
     # 1) Active trade management always takes priority.
     if active_trade:
-        side = active_trade.get("side")
-        entry = active_trade.get("entry")
+        side = active_trade.get("direction") or active_trade.get("side")
+        entry = active_trade.get("entry_price") if active_trade.get("entry_price") is not None else active_trade.get("entry")
         stop = active_trade.get("stop_loss")
-        t1 = active_trade.get("t1")
+        t1 = active_trade.get("t1_target") if active_trade.get("t1_target") is not None else active_trade.get("t1")
         unrl = active_trade.get("unrealized_pts")
-        if any("STOP_HIT_EXIT_NOW" in f for f in flags):
+        if any(
+            k in f
+            for f in flags
+            for k in ("ACTIVE_TRADE_STOP_HIT", "ACTIVE_TRADE_RUNNER_TRAIL_HIT", "ACTIVE_TRADE_T2_HIT", "STOP_HIT_EXIT_NOW")
+        ):
             action = "DO EXIT"
-            reason = f"Stop {stop} breached on {side} trade (LTP {ltp:.1f})."
-            setup_tag = "active_stop_hit"
+            if any("ACTIVE_TRADE_T2_HIT" in f for f in flags):
+                reason = f"T2 target hit on {side} trade (LTP {ltp:.1f}); exit runner."
+                setup_tag = "active_t2_hit"
+            elif any("ACTIVE_TRADE_RUNNER_TRAIL_HIT" in f for f in flags):
+                reason = f"15m runner trail stop {stop} hit on {side} trade (LTP {ltp:.1f})."
+                setup_tag = "active_runner_hit"
+            else:
+                reason = f"Stop {stop} breached on {side} trade (LTP {ltp:.1f})."
+                setup_tag = "active_stop_hit"
         elif any("T1_HIT_SCALE_50_MOVE_BE" in f for f in flags):
             action = "SCALE OUT"
             reason = f"T1 {t1} hit: book 50% and move stop to breakeven ({entry})."
@@ -252,7 +263,7 @@ def evaluate_action_call(payload: dict) -> dict:
             setup_tag = "active_trail_move"
         else:
             action = "DO HOLD"
-            unrl_txt = f"{unrl:+.1f} pts" if unrl is not None else "open"
+            unrl_txt = f"{float(unrl):+.1f} pts" if unrl is not None else "open"
             reason = f"Holding {side} ({unrl_txt}), SL {stop}, T1 {t1}, runner {runner_mode}."
             setup_tag = "active_hold"
 
@@ -339,9 +350,11 @@ def evaluate_action_call(payload: dict) -> dict:
         levels_str = f"LTP {_fmt_price(ltp)} | VWAP {_fmt_price(vwap)}"
 
     one_liner = f"[{time_ist}] {action} | {symbol} {levels_str} | {opt_str}"
+    oi_3m = float(payload.get("oi_3m") or 0.0)
+    oi_15m = float(payload.get("oi_15m") or 0.0)
     order_flow_read = (
         f"Day: {day_type} | Breadth: {green}/{total_b} | Basis: {breadth.get('basis') if breadth.get('basis') is not None else '-'} | "
-        f"OI 3m/15m: {payload.get('oi_3m', 0):+d}/{payload.get('oi_15m', 0):+d} | {reason}"
+        f"OI 3m/15m: {oi_3m:+.0f}/{oi_15m:+.0f} | {reason}"
     )
     signature = f"{action}|{side or 'NONE'}|{setup_tag}"
 
