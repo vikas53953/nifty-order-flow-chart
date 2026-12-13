@@ -1,0 +1,8 @@
+{
+  "max_daily_loss_pts": 60.0,
+  "max_trades_per_day": 4,
+  "min_rr": 1.5,
+  "capital_inr": null,
+  "risk_per_trade_pct": 1.0,
+  "lot_size": 65
+}
