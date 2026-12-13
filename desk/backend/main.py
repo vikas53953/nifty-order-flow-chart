@@ -261,7 +261,7 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
             if not is_trusted_host(self.headers.get("Host")):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Untrusted Host header"})
                 return False
-            if not is_trusted_origin(self.headers.get("Origin")):
+            if not is_trusted_origin(self.headers.get("Origin"), expected_port=ctx.port):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Untrusted Origin header"})
                 return False
             if not is_trusted_fetch_site(self.headers.get("Sec-Fetch-Site")):
@@ -269,10 +269,15 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 return False
             return True
 
-        def _authorize(self, query_params: dict[str, list[str]]) -> bool:
+        def _authorize(
+            self,
+            query_params: dict[str, list[str]],
+            *,
+            allow_query_token: bool = False,
+        ) -> bool:
             if not self._check_headers_only():
                 return False
-            q_token = (query_params.get("token") or [None])[0]
+            q_token = (query_params.get("token") or [None])[0] if allow_query_token else None
             if not check_bearer_token(self.headers.get("Authorization"), q_token, ctx.boot_token):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing or invalid bearer token"})
                 return False
@@ -338,7 +343,7 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
 
-            if not self._authorize(qs):
+            if not self._authorize(qs, allow_query_token=(path == "/api/stream")):
                 return
 
             if path == "/api/health":

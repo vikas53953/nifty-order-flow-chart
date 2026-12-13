@@ -44,15 +44,25 @@ def is_trusted_host(host_header: str | None) -> bool:
     return _extract_hostname(host_header) in LOOPBACK_HOSTS
 
 
-def is_trusted_origin(origin_header: str | None) -> bool:
-    """Verify Origin header (if sent) is strictly loopback http/https."""
+def is_trusted_origin(
+    origin_header: str | None,
+    *,
+    expected_port: int | None = None,
+) -> bool:
+    """Verify Origin header (if sent) matches this loopback desk's scheme, host, and port."""
     if not origin_header:
         return True
     parsed = urlparse(origin_header.strip())
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme != "http":
         return False
     hostname = (parsed.hostname or "").lower()
-    return hostname in LOOPBACK_HOSTS
+    if hostname not in LOOPBACK_HOSTS:
+        return False
+    if expected_port is not None:
+        origin_port = parsed.port if parsed.port is not None else 80
+        if origin_port != expected_port:
+            return False
+    return True
 
 
 def is_trusted_fetch_site(sec_fetch_site: str | None) -> bool:
