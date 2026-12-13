@@ -18,6 +18,7 @@ if REPO_ROOT not in sys.path:
 from desk.backend.cli_router import (
     CLIFailoverRouter,
     _build_handoff_prompt,
+    _parse_codex_or_gemini_output,
     _try_parse_json_object,
     build_intraday_session_memory,
 )
@@ -100,7 +101,10 @@ class TestGap1LiveMarketFeedAndScheduler(unittest.TestCase):
         with mcp_market_data._CACHE_LOCK:
             mcp_market_data._PREV_OC_MAP = {}
             mcp_market_data._LAST_VALID_OC = None
+            mcp_market_data._LAST_VALID_OC_DATE = None
+            mcp_market_data._LAST_VALID_OC_EXPIRY = None
             mcp_market_data._LAST_FUT_OI = None
+            mcp_market_data._LAST_FUT_OI_KEY = None
 
     def test_live_raw_tick_fetches_groww_and_yahoo_without_trade_rules(self):
         now_ist = datetime.datetime(2026, 12, 14, 10, 15, tzinfo=IST)
@@ -401,6 +405,157 @@ class TestGap4V4PlaybookEdgesAndTraps(unittest.TestCase):
         nifty_spec = next(s for s in DEFAULT_BOT_SPECS if s["id"] == "nifty")
         self.assertIn("Edge 9", nifty_spec["default_md"])
         self.assertIn("order_flow_read", nifty_spec["default_md"])
+
+
+class TestReviewRegressionFixes(unittest.TestCase):
+    """Regression tests for Codex NDJSON parsing, OC cache expiry, rollover OI/VWAP, and trade persistence."""
+
+    def setUp(self):
+        with mcp_market_data._CACHE_LOCK:
+            mcp_market_data._PREV_OC_MAP = {}
+            mcp_market_data._LAST_VALID_OC = None
+            mcp_market_data._LAST_VALID_OC_DATE = None
+            mcp_market_data._LAST_VALID_OC_EXPIRY = None
+            mcp_market_data._LAST_FUT_OI = None
+            mcp_market_data._LAST_FUT_OI_KEY = None
+
+    def test_codex_ndjson_fallback_extracts_agent_message_not_thread_started(self):
+        reply_json = json.dumps(
+            {
+                "action_call": "DO LONG — NIFTY26DECFUT @ 25,945",
+                "order_flow_read": "Clean VWAP reclaim.",
+                "setup_changed": True,
+                "tools_used": ["mcp:groww_raw_tick"],
+            }
+        )
+        ndjson = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_123"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply_json}}),
+                json.dumps({"type": "turn.completed"}),
+            ]
+        )
+        extracted = _parse_codex_or_gemini_output(ndjson)
+        parsed = _try_parse_json_object(extracted)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["action_call"], "DO LONG — NIFTY26DECFUT @ 25,945")
+
+    def test_expired_option_chain_cache_not_reused_next_day_and_stale_flag_exposed(self):
+        day1 = datetime.datetime(2026, 12, 15, 15, 20, tzinfo=IST)
+        day2 = datetime.datetime(2026, 12, 16, 9, 18, tzinfo=IST)
+
+        def ok_fq(sym):
+            return {"ltp": 25945.0, "high": 25960.0, "low": 25900.0, "openInterest": 10_000_000}
+
+        def ok_yahoo(sym):
+            if sym == "^NSEI":
+                return sym, {"price": 25922.0, "pct": 0.2}
+            return sym, None
+
+        snap1 = mcp_market_data.get_raw_tick(
+            demo=False,
+            now=day1,
+            fetchers={
+                "fetch_futures_quote": ok_fq,
+                "fetch_groww_candles": lambda *a, **k: [],
+                "fetch_option_chain_raw": _sample_groww_option_chain,
+                "fetch_yahoo": ok_yahoo,
+            },
+        )
+        self.assertFalse(snap1["option_chain_stale"])
+        self.assertEqual(snap1["call_wall"], 26000)
+
+        # Next day (past 2026-12-15 expiry) with blank option chain: must NOT reuse expired cache
+        snap2 = mcp_market_data.get_raw_tick(
+            demo=False,
+            now=day2,
+            fetchers={
+                "fetch_futures_quote": ok_fq,
+                "fetch_groww_candles": lambda *a, **k: [],
+                "fetch_option_chain_raw": lambda: None,
+                "fetch_yahoo": ok_yahoo,
+            },
+        )
+        self.assertTrue(snap2["option_chain_stale"])
+        self.assertIsNone(snap2["call_wall"])
+        self.assertIsNone(snap2["ce"]["contract"])
+        # Opening tick of a new day must NOT subtract yesterday's OI
+        self.assertIsNone(snap2["fut_oi_3m"])
+
+    def test_rollover_clears_outgoing_candles_and_resets_oi_baseline(self):
+        # Rollover day: next-month futures has higher volume than current-month futures
+        now_ist = datetime.datetime(2026, 12, 29, 10, 15, tzinfo=IST)
+
+        def fake_fq(sym):
+            if "DEC" in sym:
+                return {"ltp": 25900.0, "openInterest": 5_000_000, "volume": 10_000}
+            return {"ltp": 26050.0, "openInterest": 18_000_000, "volume": 250_000}
+
+        def fake_candles(sym, range_kind="daily", interval_min=1):
+            if "DEC" in sym:
+                return _sample_1m_candles(now_ist) if range_kind == "daily" else _sample_weekly_5m_candles(now_ist)
+            return []  # New rolled contract returns no candles yet
+
+        # Seed prior OI on outgoing contract first
+        with mcp_market_data._CACHE_LOCK:
+            mcp_market_data._LAST_FUT_OI = 5_000_000.0
+            mcp_market_data._LAST_FUT_OI_KEY = ("NIFTY26DECFUT", "2026-12-29")
+
+        snap = mcp_market_data.get_raw_tick(
+            demo=False,
+            now=now_ist,
+            fetchers={
+                "fetch_futures_quote": fake_fq,
+                "fetch_groww_candles": fake_candles,
+                "fetch_option_chain_raw": lambda: None,
+                "fetch_yahoo": lambda sym: (sym, {"price": 25920.0, "pct": 0.1} if sym == "^NSEI" else None),
+            },
+        )
+        self.assertEqual(snap["symbol"], "NIFTY27JANFUT")
+        # Must NOT compute 18M - 5M = +13M false jump across contract rollover
+        self.assertIsNone(snap["fut_oi_3m"])
+        # Must NOT keep outgoing contract's VWAP or prior levels
+        self.assertIsNone(snap["vwap"])
+        self.assertIsNone(snap["prior_levels"]["pdh"])
+
+    def test_structured_active_trade_persists_across_orchestrator_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "desk.db")
+            pb_dir = os.path.join(tmp, "pb")
+
+            def open_cli(cmd, **kwargs):
+                return _FakeProc(
+                    json.dumps(
+                        {
+                            "action_call": "DO LONG — NIFTY26DECFUT @ 25,945 | SL 25,905 | T1 26,010",
+                            "order_flow_read": "Breakout confirmed.",
+                            "setup_changed": True,
+                            "tools_used": ["mcp:groww_raw_tick"],
+                            "active_trade": {
+                                "side": "LONG",
+                                "entry": 25945.0,
+                                "sl": 25905.0,
+                                "t1": 26010.0,
+                                "contract": "NIFTY 15 Dec 25900 CE",
+                                "t1_hit": False,
+                            },
+                            "card": {"setup": "ORB LONG", "action": "DO LONG"},
+                        }
+                    )
+                )
+
+            db1 = DeskDB(db_path)
+            orch1 = DeskOrchestrator(db=db1, router=CLIFailoverRouter(db=db1, runner=open_cli), playbooks_dir=pb_dir)
+            orch1.handle_nifty_tick(mcp_market_data.get_raw_tick(demo=True))
+
+            # Simulate full process restart with a fresh DeskDB + DeskOrchestrator
+            db2 = DeskDB(db_path)
+            orch2 = DeskOrchestrator(db=db2, router=CLIFailoverRouter(db=db2, runner=open_cli), playbooks_dir=pb_dir)
+            self.assertEqual(orch2._active_trade["entry"], 25945.0)
+            self.assertEqual(orch2._active_trade["sl"], 25905.0)
+            self.assertEqual(orch2._active_trade["t1"], 26010.0)
+            self.assertEqual(orch2._active_trade["contract"], "NIFTY 15 Dec 25900 CE")
 
 
 if __name__ == "__main__":
