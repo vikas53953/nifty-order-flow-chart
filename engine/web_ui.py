@@ -356,15 +356,16 @@ function renderState(data) {
       aiBox.style.display = "none";
     }
 
-    // Atomically auto-fill open trade fields on a new actionable setup unless user edited the form
-    const setupKey = `${c.signature || ""}|${c.entry ?? ""}|${c.stop ?? ""}|${c.t1 ?? ""}`;
-    if (!formDirty && c.is_actionable && c.entry && c.stop && setupKey !== lastAutoFillSig) {
+    // Atomically auto-fill open trade fields only on fresh DO LONG/DO SHORT setups (not trade management)
+    const go = c.groww_option || {};
+    const isFreshEntry = c.action === "DO LONG" || c.action === "DO SHORT";
+    const setupKey = `${c.signature || ""}|${c.entry ?? ""}|${c.stop ?? ""}|${c.t1 ?? ""}|${go.contract_id || ""}|${go.ltp ?? ""}`;
+    if (!formDirty && isFreshEntry && c.entry && c.stop && setupKey !== lastAutoFillSig) {
       if (c.side) $("tr-side").value = c.side;
       $("tr-entry").value = c.entry;
       $("tr-stop").value = c.stop;
       $("tr-t1").value = c.t1 ?? "";
       $("tr-setup").value = c.setup_tag || "";
-      const go = c.groww_option || {};
       $("tr-opt").value = go.contract_id || "";
       $("tr-opt-ltp").value = go.ltp ?? "";
       lastAutoFillSig = setupKey;
@@ -492,6 +493,7 @@ async function openTrade() {
     lots: Number($("tr-lots").value || 1),
   };
   const res = await postJson("/api/trade/open", body);
+  if (res.ok) { formDirty = false; lastAutoFillSig = null; }
   setMsg(res.ok ? "Trade opened." : ("Open rejected: " + res.error));
   await fetchState();
 }
@@ -637,6 +639,13 @@ def _make_handler(ctx: DashboardContext):
                 except (KeyError, TypeError, ValueError):
                     self._send_json({"ok": False, "error": "side, entry, and stop are required"}, status=HTTPStatus.BAD_REQUEST)
                     return
+                active_sym = ((ctx.latest_cycle or {}).get("payload") or {}).get("symbol")
+                if not active_sym:
+                    active_sym = (
+                        eng.current_month_futures_symbol(datetime.datetime.now(eng.IST))
+                        if str(ctx.symbol or "AUTO").upper() == "AUTO"
+                        else str(ctx.symbol).upper()
+                    )
                 res = eng.open_trade(
                     side=side,
                     entry=entry,
@@ -648,7 +657,7 @@ def _make_handler(ctx: DashboardContext):
                     option_contract=str(body.get("option_contract") or ""),
                     option_ltp=float(body["option_ltp"]) if body.get("option_ltp") not in (None, "") else None,
                     lots=int(body.get("lots") or 1),
-                    symbol=str(body.get("symbol") or "NIFTY26DECFUT"),
+                    symbol=str(body.get("symbol") or active_sym),
                     state_file=ctx.state_file,
                     risk_config_file=ctx.risk_config_file,
                 )
