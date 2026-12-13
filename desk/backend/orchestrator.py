@@ -10,6 +10,7 @@ from desk.backend.cli_router import CLIFailoverRouter, VALID_CLIS
 from desk.backend.db import DeskDB
 from desk.backend.security import evaluate_safety_banners
 from desk.backend.sse_hub import SSEHub
+from desk.mcp_servers import mcp_journal, mcp_news_web
 from desk.windows.toast_notifier import send_toast
 
 PROTECTED_BOT_IDS = frozenset({"cos", "nifty"})
@@ -396,13 +397,53 @@ class DeskOrchestrator:
         playbook_md = self.get_playbook(bot_id)["content"]
         recent_turns = self.db.get_recent_turns(bot_id, limit=6)
         prompt = cleaned
+        consulted_tools: list[str] = []
         if bot_id == "cos":
+            context_blocks: list[str] = [f"User question: {cleaned}"]
             latest_tick = self.db.get_latest_tick_snapshot()
             if latest_tick:
-                prompt = (
-                    f"User question: {cleaned}\n\n"
-                    f"Latest raw desk tick: {json.dumps(latest_tick, default=str)}"
-                )
+                context_blocks.append(f"Latest raw desk tick: {json.dumps(latest_tick, default=str)}")
+
+            # Consult relevant specialist bots so Chief of Staff synthesizes real specialist output
+            low = cleaned.lower()
+            specialists_to_consult: list[tuple[str, str]] = []
+            if any(k in low for k in ("brief", "status", "desk", "nifty", "trade", "long", "short", "wall")):
+                specialists_to_consult.append(("nifty", "bot:nifty_bot"))
+            if any(k in low for k in ("brief", "news", "rbi", "macro", "global", "vix", "shock")):
+                specialists_to_consult.append(("macro", "bot:macro_bot"))
+            if any(k in low for k in ("bank", "bnf", "sensex", "hdfc", "icici")):
+                specialists_to_consult.append(("bnf", "bot:bnf_bot"))
+            if any(k in low for k in ("risk", "journal", "pnl", "p&l", "loss", "coach", "tilt")):
+                specialists_to_consult.append(("coach", "bot:coach_bot"))
+
+            for spec_id, pill_name in specialists_to_consult:
+                spec_bot = self.db.get_bot(spec_id)
+                if not spec_bot:
+                    continue
+                try:
+                    spec_pb = self.get_playbook(spec_id)["content"]
+                    spec_turns = self.db.get_recent_turns(spec_id, limit=4)
+                    spec_res = self.router.run_turn(
+                        bot_id=spec_id,
+                        playbook_md=spec_pb,
+                        recent_turns=spec_turns,
+                        user_prompt=f"Chief of Staff consultation: {cleaned}",
+                        preferred_cli=spec_bot["preferred_cli"],
+                    )
+                    spec_parsed = spec_res["parsed"] if isinstance(spec_res["parsed"], dict) else {}
+                    spec_text = str(spec_parsed.get("text") or spec_res["raw_text"] or "").strip()
+                    if spec_text:
+                        context_blocks.append(f"[{spec_bot['name']}]: {spec_text}")
+                        consulted_tools.append(pill_name)
+                except Exception:
+                    pass
+
+            # Attach read-only MCP summaries (Global Pulse & Journal)
+            pulse = mcp_news_web.get_global_pulse(demo=False)
+            journal_sum = mcp_journal.get_journal_summary(db_path=self.db.db_path, include_benchmark=True)
+            context_blocks.append(f"Global Pulse (display-only): {json.dumps(pulse, default=str)}")
+            context_blocks.append(f"Journal summary: {json.dumps(journal_sum, default=str)}")
+            prompt = "\n\n".join(context_blocks)
 
         turn = self.router.run_turn(
             bot_id=bot_id,
@@ -430,8 +471,13 @@ class DeskOrchestrator:
             or turn["raw_text"]
             or "No response from local CLI."
         ).strip()
-        tool_calls = parsed.get("tool_calls")
-        if not isinstance(tool_calls, list):
+        parsed_tools = parsed.get("tool_calls")
+        tool_calls: list[str] = list(consulted_tools)
+        if isinstance(parsed_tools, list):
+            for t in parsed_tools:
+                if t not in tool_calls:
+                    tool_calls.append(t)
+        if not tool_calls:
             tool_calls = [f"playbook:{os.path.basename(bot['persona_md_path'])}"]
 
         bot_msg = self.db.add_message(
