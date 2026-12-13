@@ -18,6 +18,7 @@ _LAST_VALID_OC: dict[str, Any] | None = None
 _LAST_VALID_OC_DATE: str | None = None
 _LAST_VALID_OC_EXPIRY: str | None = None
 _LAST_FUT_OI: float | None = None
+_LAST_FUT_OI_KEY: tuple[str, str] | None = None
 
 
 def _cached_oc_for_today(today_str: str) -> dict[str, Any] | None:
@@ -206,7 +207,7 @@ def get_raw_tick(
     if demo:
         return _demo_snapshot()
 
-    global _PREV_OC_MAP, _LAST_VALID_OC, _LAST_VALID_OC_DATE, _LAST_VALID_OC_EXPIRY, _LAST_FUT_OI
+    global _PREV_OC_MAP, _LAST_VALID_OC, _LAST_VALID_OC_DATE, _LAST_VALID_OC_EXPIRY, _LAST_FUT_OI, _LAST_FUT_OI_KEY
 
     now_ist = _now_ist(now)
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -283,10 +284,15 @@ def get_raw_tick(
     sell_q = float(fq.get("totalSellQty") or 0) if isinstance(fq, dict) else 0.0
     book_ratio = round(sell_q / buy_q, 2) if buy_q > 0 else None
 
+    oi_key = (active_symbol, today_str)
     with _CACHE_LOCK:
-        fut_oi_3m = round(fut_oi - _LAST_FUT_OI, 1) if (fut_oi is not None and _LAST_FUT_OI is not None) else None
+        if fut_oi is not None and _LAST_FUT_OI is not None and _LAST_FUT_OI_KEY == oi_key:
+            fut_oi_3m = round(fut_oi - _LAST_FUT_OI, 1)
+        else:
+            fut_oi_3m = None
         if fut_oi is not None:
             _LAST_FUT_OI = fut_oi
+            _LAST_FUT_OI_KEY = oi_key
 
     spot_row = ydata.get("^NSEI") or {}
     spot_ltp = round(float(spot_row["price"]), 2) if spot_row.get("price") is not None else None
