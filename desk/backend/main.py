@@ -129,8 +129,9 @@ def _make_demo_cli_runner() -> Callable[..., Any]:
                 }
         else:
             low = prompt.lower()
-            user_q_line = low.split("\n", 1)[0]
-            if "user question:" in user_q_line and ("brief" in user_q_line or "status" in user_q_line or "desk" in user_q_line):
+            user_q_lines = [ln for ln in low.splitlines() if ln.strip().startswith("user question:")]
+            user_q_line = user_q_lines[-1] if user_q_lines else ""
+            if user_q_line and ("brief" in user_q_line or "status" in user_q_line or "desk" in user_q_line):
                 payload = {
                     "text": (
                         "Desk brief: Nifty Bot is LONG above VWAP (25,928) with 8/10 heavyweights green, "
