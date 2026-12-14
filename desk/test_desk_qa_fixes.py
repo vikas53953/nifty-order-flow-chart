@@ -812,5 +812,158 @@ class TestMCPConfigWiringAndStdio(unittest.TestCase):
             self.assertTrue(summary_payload["daily_loss_lock_active"])
 
 
+class TestWindowsCLIDiscoveryCodexAndGlobalPulse(unittest.TestCase):
+    """Live Windows fixes: .cmd/.exe CLI discovery, codex stdin + stderr, live global_pulse, and review fixes."""
+
+    def test_windows_cli_discovery_checks_cmd_exe_and_common_user_dirs(self):
+        from desk.backend.cli_router import resolve_cli_binary
+
+        fake_env = {
+            "PATH": r"C:\Windows\System32",
+            "APPDATA": r"C:\Users\vikas\AppData\Roaming",
+            "USERPROFILE": r"C:\Users\vikas",
+            "LOCALAPPDATA": r"C:\Users\vikas\AppData\Local",
+        }
+        seen_paths = []
+
+        def fake_which(cand, path=None):
+            seen_paths.append((cand, path))
+            if cand == "claude.cmd":
+                return r"C:\Users\vikas\AppData\Roaming\npm\claude.cmd"
+            return None
+
+        resolved = resolve_cli_binary(
+            "claude",
+            is_windows=True,
+            env=fake_env,
+            which_fn=fake_which,
+            isfile_fn=lambda p: False,
+        )
+        self.assertEqual(resolved, r"C:\Users\vikas\AppData\Roaming\npm\claude.cmd")
+        joined_path = seen_paths[0][1]
+        self.assertIn("npm", joined_path)
+        self.assertIn(".local", joined_path)
+        self.assertIn("Programs", joined_path)
+        self.assertIn(".claude", joined_path)
+
+        # Fallback to direct isfile check in %USERPROFILE%\.local\bin when shutil.which returns None
+        expected_exe = os.path.join(fake_env["USERPROFILE"], ".local", "bin", "gemini.exe")
+        resolved_exe = resolve_cli_binary(
+            "gemini",
+            is_windows=True,
+            env=fake_env,
+            which_fn=lambda *a, **k: None,
+            isfile_fn=lambda p: p == expected_exe,
+        )
+        self.assertEqual(resolved_exe, expected_exe)
+
+        # Verify _build_command wraps .cmd via cmd.exe /c on Windows and passes codex stdin flags
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DeskDB(os.path.join(tmp, "desk.db"))
+            router = CLIFailoverRouter(
+                db=db,
+                runner=lambda *a, **k: _FakeProc("{}"),
+                resolve_binaries=False,
+                is_windows=True,
+            )
+            codex_cmd = router._build_command("codex", session_id=None, prompt="hello")
+            self.assertEqual(codex_cmd, ["codex", "exec", "--skip-git-repo-check", "--json", "-"])
+
+            # Patch resolve_cli_binary to return a .cmd wrapper on Windows
+            import unittest.mock as mock
+            router_win = CLIFailoverRouter(
+                db=db,
+                runner=lambda *a, **k: _FakeProc("{}"),
+                resolve_binaries=True,
+                is_windows=True,
+            )
+            with mock.patch(
+                "desk.backend.cli_router.resolve_cli_binary",
+                return_value=r"C:\Users\vikas\AppData\Roaming\npm\codex.cmd",
+            ):
+                wrapped = router_win._build_command("codex", session_id=None, prompt="hello")
+            self.assertEqual(wrapped[0:3], ["cmd.exe", "/c", r"C:\Users\vikas\AppData\Roaming\npm\codex.cmd"])
+            self.assertIn("--skip-git-repo-check", wrapped)
+            self.assertEqual(wrapped[-1], "-")
+
+    def test_codex_failure_surfaces_stderr_snippet_and_nifty_chat_includes_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DeskDB(os.path.join(tmp, "desk.db"))
+            db.add_trade(direction="SHORT", pts=-65.0, mode="paper", note="Breached -60 pt")
+            seen_prompts = []
+
+            def failing_cli(cmd, **kwargs):
+                seen_prompts.append(kwargs.get("input", ""))
+                if cmd[0] == "codex":
+                    return _FakeProc("", returncode=1, stderr="Not inside a trusted directory; pass --skip-git-repo-check")
+                raise FileNotFoundError(cmd[0])
+
+            router = CLIFailoverRouter(db=db, runner=failing_cli)
+            with self.assertRaises(RuntimeError) as ctx_err:
+                router.run_turn(
+                    bot_id="nifty",
+                    playbook_md="# Nifty",
+                    recent_turns=[],
+                    user_prompt="hi",
+                    preferred_cli="claude",
+                )
+            msg = str(ctx_err.exception)
+            self.assertIn("codex exited 1", msg)
+            self.assertIn("Not inside a trusted directory", msg)
+            # Nifty chat fallback memory must reflect the -60 pt SQLite breach (not false OFF)
+            self.assertTrue(any("Loss Lock: ACTIVE (-60 pt breach)" in p for p in seen_prompts))
+
+    def test_live_global_pulse_and_cross_process_oi_baseline(self):
+        from desk.mcp_servers import mcp_news_web
+
+        now_ist = datetime.datetime(2026, 12, 14, 10, 20, tzinfo=IST)
+        fake_quotes = {
+            "^NSEI": {"price": 25955.0, "pct": -0.25},
+            "^INDIAVIX": {"price": 14.2, "pct": 1.8},
+            "NQ=F": {"price": 21520.0, "pct": 0.45},
+            "INR=X": {"price": 84.88, "pct": 0.05},
+        }
+        fake_yahoo = lambda sym: (sym, fake_quotes.get(sym))
+
+        pulse = mcp_news_web.get_global_pulse(demo=False, fetch_yahoo_fn=fake_yahoo)
+        self.assertEqual(pulse["mode"], "live")
+        self.assertEqual(pulse["veto_weight"], 0)
+        self.assertEqual(pulse["nasdaq_fut"]["change_pct"], 0.45)
+        self.assertEqual(pulse["india_vix"]["value"], 14.2)
+        self.assertEqual(pulse["usdinr"]["value"], 84.88)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "desk.db")
+            db = DeskDB(db_path)
+            db.record_tick_snapshot(
+                {
+                    "ts_ist": "2026-12-14 10:17:00 IST",
+                    "symbol": "NIFTY26DECFUT",
+                    "fut_ltp": 26040.0,
+                    "fut_oi": 14_000_000.0,
+                }
+            )
+            with mcp_market_data._CACHE_LOCK:
+                mcp_market_data._LAST_FUT_OI = None
+                mcp_market_data._LAST_FUT_OI_KEY = None
+
+            snap = mcp_market_data.get_raw_tick(
+                demo=False,
+                now=now_ist,
+                db_path=db_path,
+                fetchers={
+                    "fetch_futures_quote": lambda sym: {"ltp": 26050.0, "openInterest": 14_050_000.0, "volume": 90_000},
+                    "fetch_groww_candles": lambda *a, **k: [],
+                    "fetch_option_chain_raw": lambda: None,
+                    "fetch_yahoo": fake_yahoo,
+                },
+            )
+            self.assertEqual(snap["fut_oi_3m"], 50000.0)
+            self.assertEqual(snap["global_pulse"]["mode"], "live")
+            self.assertEqual(snap["global_pulse"]["nasdaq_fut"]["change_pct"], 0.45)
+            self.assertEqual(snap["global_pulse"]["india_vix"]["value"], 14.2)
+            self.assertEqual(snap["global_pulse"]["usdinr"]["value"], 84.88)
+
+
 if __name__ == "__main__":
     unittest.main()

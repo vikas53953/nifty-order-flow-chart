@@ -23,7 +23,7 @@ def build_mcp_config(
     abs_db = os.path.abspath(db_path)
     base_env = {"PYTHONPATH": root}
 
-    mkt_args = ["-m", "desk.mcp_servers.mcp_market_data"]
+    mkt_args = ["-m", "desk.mcp_servers.mcp_market_data", "--db-path", abs_db]
     news_args = ["-m", "desk.mcp_servers.mcp_news_web"]
     if demo:
         mkt_args.append("--demo")

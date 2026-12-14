@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -14,6 +16,64 @@ from desk.backend.db import DeskDB
 from desk.mcp_servers.stdio_server import write_mcp_config_file
 
 VALID_CLIS = ("claude", "codex", "gemini")
+
+
+def _windows_extra_cli_dirs(env: dict[str, str] | None = None) -> list[str]:
+    """Return common Windows user install directories for claude/codex/gemini CLIs."""
+    e = env if env is not None else os.environ
+    dirs: list[str] = []
+    appdata = e.get("APPDATA")
+    userprofile = e.get("USERPROFILE")
+    localappdata = e.get("LOCALAPPDATA")
+    if appdata:
+        dirs.append(os.path.join(appdata, "npm"))
+    if userprofile:
+        dirs.append(os.path.join(userprofile, ".local", "bin"))
+        dirs.append(os.path.join(userprofile, ".claude", "local"))
+        dirs.append(os.path.join(userprofile, ".claude", "local", "node_modules", ".bin"))
+    if localappdata:
+        dirs.append(os.path.join(localappdata, "Programs", "claude"))
+    return dirs
+
+
+def resolve_cli_binary(
+    provider: str,
+    *,
+    is_windows: bool | None = None,
+    env: dict[str, str] | None = None,
+    which_fn: Callable[..., str | None] | None = None,
+    isfile_fn: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Resolve local CLI executable across PATH and common Windows install directories."""
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    e = env if env is not None else os.environ
+    _which = which_fn or shutil.which
+    _isfile = isfile_fn or os.path.isfile
+
+    if not win:
+        return _which(provider, path=e.get("PATH"))
+
+    extra_dirs = _windows_extra_cli_dirs(e)
+    base_path = e.get("PATH") or ""
+    sep = ";"
+    search_parts = [p for p in base_path.split(sep) if p]
+    for d in extra_dirs:
+        if d not in search_parts:
+            search_parts.append(d)
+    search_path = sep.join(search_parts)
+
+    candidates = (f"{provider}.exe", f"{provider}.cmd", f"{provider}.bat", provider)
+    for cand in candidates:
+        found = _which(cand, path=search_path)
+        if found:
+            return found
+
+    for d in extra_dirs:
+        for ext in (".exe", ".cmd", ".bat"):
+            full = os.path.join(d, f"{provider}{ext}")
+            if _isfile(full):
+                return full
+    return None
 
 PROVIDER_STATES = {
     "claude": "CLAUDE_PRIMARY",
@@ -440,9 +500,13 @@ class CLIFailoverRouter:
         clock_fn: Callable[[], float] | None = None,
         mcp_config_path: str | None = None,
         demo: bool = False,
+        resolve_binaries: bool | None = None,
+        is_windows: bool | None = None,
     ) -> None:
         self.db = db
         self.runner = runner or subprocess.run
+        self._resolve_binaries = (runner is None) if resolve_binaries is None else bool(resolve_binaries)
+        self._is_windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
         self.timeout_sec = timeout_sec
         self.clock_fn = clock_fn or time.time
         if mcp_config_path:
@@ -485,19 +549,30 @@ class CLIFailoverRouter:
         session_id: str | None,
         prompt: str,
     ) -> list[str]:
+        exe = provider
+        if self._resolve_binaries:
+            resolved = resolve_cli_binary(provider, is_windows=self._is_windows)
+            if resolved:
+                exe = resolved
+
         if provider == "claude":
-            cmd = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
+            cmd = [exe, "-p", "--verbose", "--output-format", "stream-json"]
             if session_id:
                 cmd.extend(["--resume", session_id])
             if self.mcp_config_path:
                 cmd.extend(["--strict-mcp-config", "--mcp-config", self.mcp_config_path])
-            return cmd
-        if provider == "codex":
-            return ["codex", "exec", "--json"]
-        if provider == "gemini":
+        elif provider == "codex":
+            # Read prompt from stdin (`-`) and skip git-repo trust check so Windows launches cleanly
+            cmd = [exe, "exec", "--skip-git-repo-check", "--json", "-"]
+        elif provider == "gemini":
             # Pass prompt via stdin (`input=handoff_prompt`) to avoid Windows 8,191-char CLI arg overflow
-            return ["gemini", "-p", ""]
-        raise ValueError(f"Unsupported CLI provider: {provider}")
+            cmd = [exe, "-p", ""]
+        else:
+            raise ValueError(f"Unsupported CLI provider: {provider}")
+
+        if self._is_windows and exe.lower().endswith((".cmd", ".bat")):
+            return ["cmd.exe", "/c", *cmd]
+        return cmd
 
     def get_health_snapshot(self) -> dict[str, Any]:
         now = self.clock_fn()
@@ -534,10 +609,13 @@ class CLIFailoverRouter:
         effective_memory = session_memory
         if effective_memory is None and bot_id == "nifty":
             ticks = self.db.list_today_tick_snapshots()
-            if ticks:
+            stats = self.db.get_today_trade_stats()
+            if ticks or stats["trade_count"] > 0 or stats["net_pts"] != 0.0:
                 effective_memory = build_intraday_session_memory(
                     tick_snapshots=ticks,
                     messages=recent_turns,
+                    daily_pnl_pts=stats["net_pts"],
+                    trades_today=stats["trade_count"],
                 )
 
         handoff_prompt = _build_handoff_prompt(
@@ -628,7 +706,9 @@ class CLIFailoverRouter:
                     )
                 else:
                     self.db.record_quota_event(provider, "error")
-                    failover_reasons.append(f"{provider} exited {returncode}")
+                    err_snippet = re.sub(r"\s+", " ", (stderr or stdout or "").strip())[:200]
+                    detail = f" ({err_snippet})" if err_snippet else ""
+                    failover_reasons.append(f"{provider} exited {returncode}{detail}")
                 continue
 
             # Provider succeeded

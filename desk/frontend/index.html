@@ -1238,9 +1238,14 @@
         }
       });
 
+      let tradeSubmitting = false;
       document.getElementById("trade-log-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (tradeSubmitting) return;
         const st = document.getElementById("tl-status");
+        const submitBtn = e.target.querySelector('button[type="submit"]');
+        tradeSubmitting = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           const res = await api("POST", "/api/trades", {
             dir: document.getElementById("tl-dir").value,
@@ -1259,6 +1264,9 @@
         } catch (err) {
           st.textContent = "Error: " + err.message;
           st.style.color = "var(--rose)";
+        } finally {
+          tradeSubmitting = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
 

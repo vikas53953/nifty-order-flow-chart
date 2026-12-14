@@ -421,10 +421,12 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/drawer/journal":
                 summary = mcp_journal.get_journal_summary(
-                    db_path=ctx.db.db_path, include_benchmark=True
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
                 )
                 trades = mcp_journal.list_trades(db_path=ctx.db.db_path, include_benchmark=True)
-                live_pnl = round(ctx.daily_pnl_pts + summary["today_net_pts"], 2)
+                live_pnl = summary["today_net_pts"]
                 trades_today = summary["today_trade_count"]
                 latest = ctx.db.get_latest_tick_snapshot()
                 feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
@@ -456,7 +458,9 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 mode_filter = (qs.get("mode") or [None])[0]
                 trades = ctx.db.list_trades(date=date_filter, mode=mode_filter)
                 summary = mcp_journal.get_journal_summary(
-                    db_path=ctx.db.db_path, include_benchmark=True
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
                 )
                 self._send_json(HTTPStatus.OK, {"trades": trades, "summary": summary})
                 return
@@ -524,9 +528,11 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                     return
 
                 summary = mcp_journal.get_journal_summary(
-                    db_path=ctx.db.db_path, include_benchmark=True
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
                 )
-                live_pnl = round(ctx.daily_pnl_pts + summary["today_net_pts"], 2)
+                live_pnl = summary["today_net_pts"]
                 trades_today = summary["today_trade_count"]
                 latest = ctx.db.get_latest_tick_snapshot()
                 feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
@@ -658,9 +664,11 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Trade {trade_id} not found"})
                     return
                 summary = mcp_journal.get_journal_summary(
-                    db_path=ctx.db.db_path, include_benchmark=True
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
                 )
-                live_pnl = round(ctx.daily_pnl_pts + summary["today_net_pts"], 2)
+                live_pnl = summary["today_net_pts"]
                 trades_today = summary["today_trade_count"]
                 latest = ctx.db.get_latest_tick_snapshot()
                 feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True

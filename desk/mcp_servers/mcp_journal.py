@@ -96,12 +96,13 @@ def get_journal_summary(
     db_path: str | None = None,
     include_benchmark: bool = True,
     date_ist: str | None = None,
+    pnl_offset_pts: float = 0.0,
 ) -> dict[str, Any]:
     bm_pts = round(sum(t["pts"] for t in DEC9_11_BENCHMARK_TRADES), 1)
     bm_wins = sum(1 for t in DEC9_11_BENCHMARK_TRADES if t["pts"] > 0)
     bm_losses = sum(1 for t in DEC9_11_BENCHMARK_TRADES if t["pts"] <= 0)
     all_trades = list_trades(db_path=db_path, include_benchmark=include_benchmark)
-    today_pnl = get_today_pnl_pts(db_path=db_path, date_ist=date_ist)
+    today_pnl = round(get_today_pnl_pts(db_path=db_path, date_ist=date_ist) + float(pnl_offset_pts or 0.0), 2)
     today_trade_count = get_today_trade_count(db_path=db_path, date_ist=date_ist)
     daily_loss_lock_active = today_pnl <= DAILY_LOSS_LOCK_PTS
     max_trades_lock_active = today_trade_count >= MAX_TRADES_PER_DAY
