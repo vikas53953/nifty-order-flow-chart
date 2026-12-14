@@ -499,16 +499,19 @@ def _default_subprocess_runner(
     """Run CLI subprocess with Windows process-tree cleanup on timeout so failover never stalls."""
     stdout_pipe = subprocess.PIPE if capture_output else None
     stderr_pipe = subprocess.PIPE if capture_output else None
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if input is not None else None,
-        stdout=stdout_pipe,
-        stderr=stderr_pipe,
-        text=text,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if input is not None else None,
+        "stdout": stdout_pipe,
+        "stderr": stderr_pipe,
+        "text": text,
+    }
+    if text:
+        popen_kwargs["encoding"] = "utf-8"
+        popen_kwargs["errors"] = "replace"
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         out, err = proc.communicate(input=input, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         if sys.platform == "win32":
             try:
                 subprocess.run(
