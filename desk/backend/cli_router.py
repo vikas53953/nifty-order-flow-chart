@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from desk.backend.db import DeskDB
+from desk.mcp_servers.stdio_server import write_mcp_config_file
 
 VALID_CLIS = ("claude", "codex", "gemini")
 
@@ -31,14 +33,15 @@ NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON
   "tools_used": ["mcp:groww_raw_tick", "mcp:option_chain_oi"],
   "active_trade": null,
   "card": {
+    "data_source_type": "snapshot_proxy",
     "setup": "SETUP CHANGED: <short label>",
     "action": "DO LONG | DO SHORT | DO HOLD | SCALE OUT | MOVE STOP TO BE | DO EXIT | DO WAIT",
     "groww_option": "Exact Groww 1-strike ITM CE/PE contract @ Rs <ltp> (Lot Rs <cost>)",
-    "absorption": "<wall / buyer-seller absorption read>",
-    "exhaustion": "<exhaustion / trapped-side read>",
-    "delta_flip": "<breadth / delta shift>",
-    "trapped_traders": "<who is trapped and where>",
-    "flow": "<option wall OI build/unwind + futures OI flow>",
+    "absorption": "<snapshot_proxy: 3m wall OI / VWAP defense read, not L2 tick prints>",
+    "exhaustion": "<snapshot_proxy: 3m stall / OI unwind read>",
+    "delta_flip": "<snapshot_proxy: Top-10 breadth / 3m book ratio shift, not tick CVD>",
+    "trapped_traders": "<snapshot_proxy: trapped side from VWAP + OI walls>",
+    "flow": "<snapshot_proxy: option wall OI build/unwind + 3m futures OI/vol delta>",
     "day_bias": "<TREND_UP | TREND_DOWN | RANGE | REVERSAL>",
     "plan": "<entry, SL, T1 50% scale, BE/15m trail plan>",
     "context": "<VWAP/SD, ORB, prior levels, v4 edge context>",
@@ -47,6 +50,7 @@ NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON
 }
 Rules:
 - Set "card": null whenever "setup_changed" is false.
+- Groww 3m REST order-flow fields (totalBuyQty/totalSellQty, book_sell_buy_ratio, fut_volume, fut_oi_3m) are snapshot_proxy only (NOT L2 tick depth, CVD, or footprint); never hallucinate tick-level L2 prints.
 - When a trade is open (DO LONG / DO SHORT / DO HOLD / SCALE OUT / MOVE STOP TO BE), set "active_trade" to {"side": "LONG|SHORT", "entry": <num>, "sl": <num>, "t1": <num>, "t1_hit": <bool>, "trail_stop": <num|null>, "option_contract": "<str>"}; set "active_trade": null when flat or on DO EXIT.
 - Never omit "action_call", "order_flow_read", "setup_changed", "card", or "tools_used"."""
 
@@ -143,6 +147,7 @@ def build_intraday_session_memory(
     tick_snapshots: list[dict[str, Any]],
     messages: list[dict[str, Any]] | None = None,
     daily_pnl_pts: float = 0.0,
+    trades_today: int = 0,
     active_trade: dict[str, Any] | None = None,
     max_compact_ticks: int = MAX_COMPACT_TICK_HISTORY,
 ) -> dict[str, Any]:
@@ -189,13 +194,18 @@ def build_intraday_session_memory(
         )
 
     effective_trade = active_trade if active_trade is not None else infer_active_trade_from_messages(messages or [])
+    pnl_val = round(float(daily_pnl_pts), 2)
+    trades_val = int(trades_today)
 
     return {
         "ticks_today": len(tick_snapshots or []),
         "session_open": session_open,
         "orb_915_930": {"high": orb_high, "low": orb_low},
         "session_range": {"high": session_high, "low": session_low},
-        "daily_pnl_pts": round(float(daily_pnl_pts), 2),
+        "daily_pnl_pts": pnl_val,
+        "trades_today": trades_val,
+        "daily_loss_lock_active": pnl_val <= -60.0,
+        "max_trades_lock_active": trades_val >= 4,
         "active_trade": effective_trade,
         "compact_tick_history": compact_lines[-max_compact_ticks:],
     }
@@ -211,11 +221,15 @@ def _format_session_memory(session_memory: dict[str, Any] | str | None) -> str:
     srange = session_memory.get("session_range") or {}
     trade = session_memory.get("active_trade")
     ticks = session_memory.get("compact_tick_history") or []
+    pnl_val = session_memory.get("daily_pnl_pts", 0.0)
+    trades_val = session_memory.get("trades_today", 0)
+    loss_lock = "ACTIVE (-60 pt breach)" if session_memory.get("daily_loss_lock_active") else "OFF"
+    trades_lock = "ACTIVE (4/4 limit)" if session_memory.get("max_trades_lock_active") else "OFF"
     lines = [
         f"Ticks today: {session_memory.get('ticks_today', 0)} | Session Open: {session_memory.get('session_open')}",
         f"ORB (09:15-09:30 IST): High={orb.get('high')} / Low={orb.get('low')}",
         f"Session High/Low: High={srange.get('high')} / Low={srange.get('low')}",
-        f"Day P&L (pts): {session_memory.get('daily_pnl_pts', 0.0)}",
+        f"Day P&L (pts): {pnl_val} | Trades today: {trades_val}/4 | Loss Lock: {loss_lock} | Max-Trades Lock: {trades_lock}",
         f"Active Trade State: {json.dumps(trade, default=str) if trade else 'FLAT (no open trade)'}",
     ]
     if ticks:
@@ -425,12 +439,26 @@ class CLIFailoverRouter:
         timeout_sec: int = 45,
         clock_fn: Callable[[], float] | None = None,
         mcp_config_path: str | None = None,
+        demo: bool = False,
     ) -> None:
         self.db = db
         self.runner = runner or subprocess.run
         self.timeout_sec = timeout_sec
         self.clock_fn = clock_fn or time.time
-        self.mcp_config_path = mcp_config_path
+        if mcp_config_path:
+            self.mcp_config_path: str | None = mcp_config_path
+        elif getattr(db, "db_path", None) and db.db_path != ":memory:":
+            default_cfg = os.path.join(
+                os.path.dirname(os.path.abspath(db.db_path)),
+                "mcp_servers.json",
+            )
+            self.mcp_config_path = write_mcp_config_file(
+                default_cfg,
+                db_path=db.db_path,
+                demo=demo,
+            )
+        else:
+            self.mcp_config_path = None
 
         self._lock = threading.RLock()
         self._cooldown_until: dict[str, float] = {}
@@ -486,6 +514,7 @@ class CLIFailoverRouter:
                 "active_provider": self._last_provider,
                 "state": self._last_state,
                 "failover_notice": self._last_failover_notice,
+                "mcp_config_path": self.mcp_config_path,
                 "providers": providers,
                 "quota_events": self.db.list_quota_events(limit=15),
             }

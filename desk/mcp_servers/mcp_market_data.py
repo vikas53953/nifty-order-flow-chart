@@ -65,6 +65,9 @@ def _demo_snapshot() -> dict[str, Any]:
         "ts_ist": _now_ist_str(),
         "feed_fresh": True,
         "symbol": "NIFTY26DECFUT",
+        "order_flow_data_type": "snapshot_proxy",
+        "order_flow_source": "groww_3m_rest_snapshot",
+        "l2_tick_depth_available": False,
         "fut_ltp": fut_ltp,
         "fut_high": 25962.0,
         "fut_low": 25884.0,
@@ -72,6 +75,20 @@ def _demo_snapshot() -> dict[str, Any]:
         "fut_oi_3m": 240.0,
         "fut_volume": 124500,
         "book_sell_buy_ratio": 0.78,
+        "order_flow_proxy": {
+            "data_type": "snapshot_proxy",
+            "l2_tick_depth_available": False,
+            "tick_cvd_available": False,
+            "total_buy_qty_snapshot": 250000.0,
+            "total_sell_qty_snapshot": 195000.0,
+            "book_sell_buy_ratio_proxy": 0.78,
+            "fut_volume_snapshot": 124500,
+            "fut_oi_3m_delta_proxy": 240.0,
+            "warning": (
+                "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
+                "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+            ),
+        },
         "spot_ltp": spot_ltp,
         "bank_nifty": {"price": 54120.5, "pct": 0.65},
         "india_vix": {"price": 13.8, "pct": -1.2, "first_30m_pct": -0.4},
@@ -379,6 +396,9 @@ def get_raw_tick(
         "feed_fresh": feed_fresh,
         "option_chain_stale": option_chain_stale,
         "symbol": active_symbol,
+        "order_flow_data_type": "snapshot_proxy",
+        "order_flow_source": "groww_3m_rest_snapshot",
+        "l2_tick_depth_available": False,
         "fut_ltp": fut_ltp,
         "fut_high": fut_high,
         "fut_low": fut_low,
@@ -386,6 +406,20 @@ def get_raw_tick(
         "fut_oi_3m": fut_oi_3m,
         "fut_volume": fut_vol,
         "book_sell_buy_ratio": book_ratio,
+        "order_flow_proxy": {
+            "data_type": "snapshot_proxy",
+            "l2_tick_depth_available": False,
+            "tick_cvd_available": False,
+            "total_buy_qty_snapshot": buy_q if buy_q > 0 else None,
+            "total_sell_qty_snapshot": sell_q if sell_q > 0 else None,
+            "book_sell_buy_ratio_proxy": book_ratio,
+            "fut_volume_snapshot": fut_vol,
+            "fut_oi_3m_delta_proxy": fut_oi_3m,
+            "warning": (
+                "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
+                "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+            ),
+        },
         "spot_ltp": spot_ltp,
         "spot_open": spot_row.get("open"),
         "spot_prev_close": spot_row.get("prev_close"),
@@ -443,6 +477,8 @@ def get_option_chain_oi(*, demo: bool = False) -> dict[str, Any]:
     return {
         "ts_ist": snap["ts_ist"],
         "read_only": True,
+        "order_flow_data_type": "snapshot_proxy",
+        "l2_tick_depth_available": False,
         "atm_pcr": snap["atm_pcr"],
         "call_wall": snap["call_wall"],
         "put_wall": snap["put_wall"],
@@ -462,3 +498,49 @@ def get_top10_breadth(*, demo: bool = False) -> dict[str, Any]:
         "read_only": True,
         "top10_breadth": snap["top10_breadth"],
     }
+
+
+def _main(argv: list[str] | None = None) -> int:
+    import argparse
+    from desk.mcp_servers.stdio_server import run_stdio_server
+
+    parser = argparse.ArgumentParser(description="Read-only Nifty Market Data MCP stdio server")
+    parser.add_argument("--demo", action="store_true", help="Serve deterministic demo snapshots")
+    args = parser.parse_args(argv)
+    default_demo = bool(args.demo)
+
+    tools = {
+        "get_raw_tick": {
+            "description": "Fetch read-only 3m NIFTY futures/spot/VWAP/OI snapshot_proxy tick (not L2 tick depth/CVD).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_raw_tick(demo=bool(a.get("demo", default_demo))),
+        },
+        "get_option_chain_oi": {
+            "description": "Fetch read-only Groww option chain walls, ATM PCR, and 1-strike ITM CE/PE.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_option_chain_oi(demo=bool(a.get("demo", default_demo))),
+        },
+        "get_top10_breadth": {
+            "description": "Fetch read-only Nifty Top-10 heavyweight breadth count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_top10_breadth(demo=bool(a.get("demo", default_demo))),
+        },
+    }
+    run_stdio_server(server_name="mcp_market_data", tools=tools)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -558,5 +558,259 @@ class TestReviewRegressionFixes(unittest.TestCase):
             self.assertEqual(orch2._active_trade["contract"], "NIFTY 15 Dec 25900 CE")
 
 
+class TestTradesTableAndRiskGuardrails(unittest.TestCase):
+    """Survival Defect #1: SQLite trades table, -60 pt daily loss lock, max 4 trades/day, and logging API."""
+
+    def test_sqlite_trades_table_created_and_loss_lock_fires_in_mcp_journal(self):
+        import sqlite3
+        from desk.mcp_servers import mcp_journal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "desk.db")
+            db = DeskDB(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+            self.assertTrue({"id", "date", "dir", "pts", "mode", "contract", "note", "created_at"}.issubset(cols))
+
+            today = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+            t1 = db.add_trade(direction="LONG", pts=-35.0, mode="paper", date=today, note="SL hit #1")
+            self.assertEqual(t1["dir"], "LONG")
+            self.assertEqual(t1["mode"], "paper")
+
+            s1 = mcp_journal.get_journal_summary(db_path=db_path, date_ist=today)
+            self.assertEqual(s1["today_net_pts"], -35.0)
+            self.assertEqual(s1["today_trade_count"], 1)
+            self.assertFalse(s1["daily_loss_lock_active"])
+            self.assertFalse(s1["max_trades_lock_active"])
+
+            db.add_trade(direction="SHORT", pts=-28.5, mode="live", date=today, note="SL hit #2")
+            s2 = mcp_journal.get_journal_summary(db_path=db_path, date_ist=today)
+            self.assertEqual(s2["today_net_pts"], -63.5)
+            self.assertEqual(s2["today_trade_count"], 2)
+            self.assertTrue(s2["daily_loss_lock_active"])
+            self.assertTrue(s2["guardrails_active"])
+
+            # Input validation rejects bad direction/mode/non-finite pts
+            with self.assertRaises(ValueError):
+                db.add_trade(direction="SIDEWAYS", pts=10.0)
+            with self.assertRaises(ValueError):
+                db.add_trade(direction="LONG", pts=10.0, mode="margin")
+            with self.assertRaises(ValueError):
+                db.add_trade(direction="LONG", pts=float("nan"))
+
+    def test_trade_logging_endpoints_fire_loss_lock_and_max_4_trades_guardrail(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from desk.backend.main import create_desk_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server, ctx = create_desk_server(
+                host="127.0.0.1",
+                port=0,
+                db_path=os.path.join(tmp, "desk.db"),
+                jsonl_path=os.path.join(tmp, "metrics.jsonl"),
+                playbooks_dir=os.path.join(tmp, "pb"),
+                demo=True,
+            )
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{ctx.port}"
+
+            def req(method: str, path: str, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Authorization": f"Bearer {ctx.boot_token}"}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                # Log 4 paper/live trades totaling -65.0 pts
+                for i, pts in enumerate((-20.0, -15.0, -15.0, -15.0), start=1):
+                    st, payload = req(
+                        "POST",
+                        "/api/trades",
+                        {
+                            "dir": "LONG" if i % 2 else "SHORT",
+                            "pts": pts,
+                            "mode": "paper",
+                            "contract": "NIFTY 15 Dec 25900 CE",
+                            "note": f"Test trade #{i}",
+                        },
+                    )
+                    self.assertEqual(st, 201)
+                    self.assertTrue(payload["ok"])
+
+                # Both -60 pt daily loss lock AND max 4 trades/day lock must be active
+                st_j, j_data = req("GET", "/api/drawer/journal")
+                self.assertEqual(st_j, 200)
+                self.assertEqual(j_data["summary"]["today_net_pts"], -65.0)
+                self.assertEqual(j_data["summary"]["today_trade_count"], 4)
+                self.assertTrue(j_data["summary"]["daily_loss_lock_active"])
+                self.assertTrue(j_data["summary"]["max_trades_lock_active"])
+                banner_codes = {b["code"] for b in j_data["safety_banners"]}
+                self.assertTrue({"daily_loss_lock", "max_trades_lock"}.issubset(banner_codes))
+                self.assertTrue(all(b["non_blocking"] is True for b in j_data["safety_banners"]))
+
+                # /api/tick still executes AI unfiltered (Pure AI-First) while surfacing both banners
+                st_t, t_data = req("POST", "/api/tick", {})
+                self.assertEqual(st_t, 200)
+                self.assertEqual(len(t_data["messages"]), 2)
+                tick_codes = {b["code"] for b in t_data["safety_banners"]}
+                self.assertTrue({"daily_loss_lock", "max_trades_lock"}.issubset(tick_codes))
+
+                # DELETE /api/trades/<id> removes a logged trade and updates P&L/count
+                st_list, list_data = req("GET", "/api/trades")
+                self.assertEqual(st_list, 200)
+                self.assertEqual(len(list_data["trades"]), 4)
+                del_id = list_data["trades"][-1]["id"]
+                st_del, del_data = req("DELETE", f"/api/trades/{del_id}")
+                self.assertEqual(st_del, 200)
+                self.assertEqual(del_data["trades_today"], 3)
+                self.assertEqual(del_data["daily_pnl_pts"], -50.0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class TestSnapshotProxyHonestLabeling(unittest.TestCase):
+    """Survival Defect #2: Honest snapshot_proxy labeling (never L2 tick-level CVD/footprint)."""
+
+    def test_market_data_demo_and_live_label_snapshot_proxy(self):
+        demo_snap = mcp_market_data.get_raw_tick(demo=True)
+        self.assertEqual(demo_snap["order_flow_data_type"], "snapshot_proxy")
+        self.assertFalse(demo_snap["l2_tick_depth_available"])
+        proxy = demo_snap["order_flow_proxy"]
+        self.assertEqual(proxy["data_type"], "snapshot_proxy")
+        self.assertFalse(proxy["l2_tick_depth_available"])
+        self.assertFalse(proxy["tick_cvd_available"])
+        self.assertIn("snapshot_proxy", proxy["warning"])
+
+        now_ist = datetime.datetime(2026, 12, 14, 10, 15, tzinfo=IST)
+        live_snap = mcp_market_data.get_raw_tick(
+            demo=False,
+            now=now_ist,
+            fetchers={
+                "fetch_futures_quote": lambda sym: {
+                    "ltp": 25945.0,
+                    "openInterest": 14_000_000,
+                    "volume": 80_000,
+                    "totalBuyQty": 200_000,
+                    "totalSellQty": 150_000,
+                },
+                "fetch_groww_candles": lambda *a, **k: [],
+                "fetch_option_chain_raw": lambda: None,
+                "fetch_yahoo": lambda sym: (sym, {"price": 25920.0, "pct": 0.2} if sym == "^NSEI" else None),
+            },
+        )
+        self.assertEqual(live_snap["order_flow_data_type"], "snapshot_proxy")
+        self.assertFalse(live_snap["l2_tick_depth_available"])
+        self.assertEqual(live_snap["order_flow_proxy"]["total_buy_qty_snapshot"], 200000.0)
+        self.assertEqual(live_snap["order_flow_proxy"]["total_sell_qty_snapshot"], 150000.0)
+        self.assertEqual(live_snap["order_flow_proxy"]["book_sell_buy_ratio_proxy"], 0.75)
+
+    def test_playbook_prompt_card_and_ui_label_snapshot_proxy(self):
+        pb_path = os.path.join(DESK_DIR, "playbooks", "nifty.md")
+        with open(pb_path, encoding="utf-8") as fh:
+            pb_text = fh.read()
+        self.assertIn("snapshot_proxy", pb_text)
+        self.assertIn("NOT", pb_text)
+
+        prompt = _build_handoff_prompt(
+            playbook_md=pb_text,
+            recent_turns=[],
+            user_prompt="{}",
+            response_schema="nifty_tick",
+        )
+        self.assertIn("snapshot_proxy", prompt)
+
+        ui_path = os.path.join(DESK_DIR, "frontend", "index.html")
+        with open(ui_path, encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn("snapshot_proxy", ui_html)
+        self.assertIn("SNAPSHOT PROXY (NO L2 TICK/CVD)", ui_html)
+        self.assertIn("Absorption (Snapshot Proxy)", ui_html)
+        self.assertIn("trade-log-form", ui_html)
+
+
+class TestMCPConfigWiringAndStdio(unittest.TestCase):
+    """Survival Defect #3: mcp_config_path auto-wired into CLIFailoverRouter + working stdio MCP servers."""
+
+    def test_cli_router_auto_generates_and_passes_mcp_config_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DeskDB(os.path.join(tmp, "desk.db"))
+            seen_cmds = []
+
+            def fake_cli(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                return _FakeProc(json.dumps({"text": "ok", "tools_used": ["mcp:journal_sql"]}))
+
+            router = CLIFailoverRouter(db=db, runner=fake_cli)
+            self.assertIsNotNone(router.mcp_config_path)
+            self.assertTrue(os.path.isfile(router.mcp_config_path))
+
+            with open(router.mcp_config_path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            servers = cfg.get("mcpServers") or {}
+            self.assertTrue({"mcp_market_data", "mcp_journal", "mcp_news_web"}.issubset(servers.keys()))
+
+            router.run_turn(
+                bot_id="nifty",
+                playbook_md="# Nifty",
+                recent_turns=[],
+                user_prompt="check",
+                preferred_cli="claude",
+            )
+            self.assertIn("--strict-mcp-config", seen_cmds[0])
+            self.assertIn("--mcp-config", seen_cmds[0])
+            idx = seen_cmds[0].index("--mcp-config")
+            self.assertEqual(seen_cmds[0][idx + 1], router.mcp_config_path)
+
+    def test_stdio_mcp_servers_respond_to_jsonrpc_initialize_list_and_call(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "desk.db")
+            db = DeskDB(db_path)
+            db.add_trade(direction="SHORT", pts=-62.0, mode="paper", note="Loss lock test")
+
+            reqs = (
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "get_journal_summary", "arguments": {}},
+                    }
+                )
+                + "\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-m", "desk.mcp_servers.mcp_journal", "--db-path", db_path],
+                input=reqs,
+                text=True,
+                capture_output=True,
+                cwd=REPO_ROOT,
+                timeout=10,
+                check=True,
+            )
+            lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "mcp_journal")
+            tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+            self.assertTrue({"get_journal_summary", "list_trades"}.issubset(tool_names))
+            summary_payload = json.loads(lines[2]["result"]["content"][0]["text"])
+            self.assertEqual(summary_payload["today_net_pts"], -62.0)
+            self.assertTrue(summary_payload["daily_loss_lock_active"])
+
+
 if __name__ == "__main__":
     unittest.main()

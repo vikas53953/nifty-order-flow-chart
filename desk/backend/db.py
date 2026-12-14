@@ -5,12 +5,21 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import math
 from typing import Any
+
+IST = timezone(timedelta(hours=5, minutes=30))
+VALID_TRADE_DIRS = frozenset({"LONG", "SHORT"})
+VALID_TRADE_MODES = frozenset({"paper", "live"})
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def ist_today_str() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
 
 
 class DeskDB:
@@ -93,7 +102,21 @@ class DeskDB:
                   updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS trades (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  date TEXT NOT NULL,
+                  dir TEXT NOT NULL,
+                  pts REAL NOT NULL,
+                  mode TEXT NOT NULL DEFAULT 'paper',
+                  contract TEXT,
+                  entry_price REAL,
+                  exit_price REAL,
+                  note TEXT NOT NULL DEFAULT '',
+                  created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_bot_id_id ON messages(bot_id, id);
+                CREATE INDEX IF NOT EXISTS idx_trades_date_id ON trades(date, id);
                 """
             )
 
@@ -418,3 +441,131 @@ class DeskDB:
                 """,
                 (key, encoded, utc_now_iso()),
             )
+
+    @staticmethod
+    def _validate_finite_float(value: Any, field_name: str) -> float:
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be a number.") from exc
+        if not math.isfinite(num):
+            raise ValueError(f"{field_name} must be a finite number.")
+        return num
+
+    def add_trade(
+        self,
+        *,
+        direction: str,
+        pts: float,
+        mode: str = "paper",
+        date: str | None = None,
+        contract: str | None = None,
+        entry_price: float | None = None,
+        exit_price: float | None = None,
+        note: str = "",
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Log a manual paper or live trade into SQLite `trades` (strictly read-only desk journal)."""
+        clean_dir = str(direction or "").strip().upper()
+        if clean_dir not in VALID_TRADE_DIRS:
+            raise ValueError("dir must be 'LONG' or 'SHORT'.")
+
+        clean_mode = str(mode or "paper").strip().lower()
+        if clean_mode not in VALID_TRADE_MODES:
+            raise ValueError("mode must be 'paper' or 'live'.")
+
+        clean_pts = round(self._validate_finite_float(pts, "pts"), 2)
+        clean_entry = (
+            round(self._validate_finite_float(entry_price, "entry_price"), 2)
+            if entry_price is not None and entry_price != ""
+            else None
+        )
+        clean_exit = (
+            round(self._validate_finite_float(exit_price, "exit_price"), 2)
+            if exit_price is not None and exit_price != ""
+            else None
+        )
+
+        clean_date = (str(date).strip() if date else ist_today_str())
+        try:
+            datetime.strptime(clean_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("date must be formatted as YYYY-MM-DD.") from exc
+
+        clean_contract = str(contract).strip() if contract else None
+        clean_note = str(note or "").strip()
+        ts = created_at or utc_now_iso()
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO trades
+                  (date, dir, pts, mode, contract, entry_price, exit_price, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_date,
+                    clean_dir,
+                    clean_pts,
+                    clean_mode,
+                    clean_contract,
+                    clean_entry,
+                    clean_exit,
+                    clean_note,
+                    ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM trades WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def list_trades(
+        self,
+        *,
+        date: str | None = None,
+        mode: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if date:
+            clauses.append("date = ?")
+            params.append(str(date).strip())
+        if mode:
+            clauses.append("mode = ?")
+            params.append(str(mode).strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM trades {where} ORDER BY id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_trade(self, trade_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM trades WHERE id = ?", (int(trade_id),))
+            return cur.rowcount > 0
+
+    def get_today_trade_stats(self, date_ist: str | None = None) -> dict[str, Any]:
+        today_str = date_ist or ist_today_str()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                  COUNT(*) AS trade_count,
+                  COALESCE(SUM(pts), 0.0) AS net_pts,
+                  COALESCE(SUM(CASE WHEN pts > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                  COALESCE(SUM(CASE WHEN pts <= 0 THEN 1 ELSE 0 END), 0) AS losses
+                FROM trades
+                WHERE date = ?
+                """,
+                (today_str,),
+            ).fetchone()
+            return {
+                "date": today_str,
+                "trade_count": int(row["trade_count"] or 0),
+                "net_pts": round(float(row["net_pts"] or 0.0), 2),
+                "wins": int(row["wins"] or 0),
+                "losses": int(row["losses"] or 0),
+            }

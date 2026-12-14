@@ -299,12 +299,25 @@ class DeskOrchestrator:
         raw_snapshot: dict[str, Any],
         *,
         daily_pnl_pts: float | None = None,
+        trades_today: int | None = None,
     ) -> dict[str, Any]:
         """Process one raw 3m snapshot via the AI router and emit Message 1 + Message 2."""
-        pnl = self.daily_pnl_pts if daily_pnl_pts is None else float(daily_pnl_pts)
+        if daily_pnl_pts is None:
+            pnl = round(
+                self.daily_pnl_pts + mcp_journal.get_today_pnl_pts(db_path=self.db.db_path),
+                2,
+            )
+        else:
+            pnl = float(daily_pnl_pts)
+        today_trades = (
+            mcp_journal.get_today_trade_count(db_path=self.db.db_path)
+            if trades_today is None
+            else int(trades_today)
+        )
         banners = evaluate_safety_banners(
             daily_pnl_pts=pnl,
             feed_fresh=bool(raw_snapshot.get("feed_fresh", True)),
+            trades_today=today_trades,
         )
         if self.sse_hub is not None:
             for b in banners:
@@ -329,6 +342,7 @@ class DeskOrchestrator:
             tick_snapshots=today_ticks,
             messages=self.db.get_messages("nifty", limit=200),
             daily_pnl_pts=pnl,
+            trades_today=today_trades,
             active_trade=self._active_trade,
         )
         turn = self.router.run_turn(
@@ -394,9 +408,13 @@ class DeskOrchestrator:
         card_to_attach: dict[str, Any] | None = None
         if setup_changed and isinstance(raw_card, dict):
             card_to_attach = dict(raw_card)
-            # Ensure all required visual Order-Flow Card keys are present
+            # Ensure all required visual Order-Flow Card keys and honest data source type are present
             for field in REQUIRED_CARD_FIELDS:
                 card_to_attach.setdefault(field, "")
+            card_to_attach.setdefault(
+                "data_source_type",
+                raw_snapshot.get("order_flow_data_type", "snapshot_proxy"),
+            )
 
         if parsed.get("setup_signature"):
             self._last_setup_signature = str(parsed["setup_signature"])

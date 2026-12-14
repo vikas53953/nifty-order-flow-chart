@@ -10,6 +10,7 @@
 - **T1 scale & trend runner**: book **50% at T1** and move runner to breakeven. On `TREND_UP` / `TREND_DOWN` days, drop the T2 cap and trail the runner behind the **15m low/high** until **15:15 IST**; allow pullback re-entries at VWAP+1SD or support; block counter-trend trades against VWAP when **>= 7/10 heavyweights** agree.
 - **Time-based exits**: exit or move to breakeven if price stalls **15–20 min** at an option wall before **14:30 IST**; apply the **14:24 IST (2:24 PM) absorption exit** on normal days (lifted only on Tuesday expiry gamma-blast).
 - **Global Pulse** (Nasdaq futures, India VIX headlines, USD/INR) is display-only (`veto_weight = 0`).
+- **Data Honesty (`snapshot_proxy` only — NO L2 tick/CVD hallucination)**: Groww 3-minute REST order-flow fields (`totalBuyQty`/`totalSellQty`, `book_sell_buy_ratio`, `fut_volume`, `fut_oi_3m`) are **`snapshot_proxy`** readings (spoofable passive book quantities + 3m cumulative volume/OI deltas), **NOT** L2 tick-level depth, tick CVD, or footprint imbalance. Never claim tick-level bid/ask prints or L2 footprint absorption; describe reads honestly as 3m OI, VWAP, breadth, and snapshot-proxy structure.
 
 ## 9 Confirmed v4 Edges (AI Guidance — Zero Python Vetoes)
 1. **Edge 1 — Shallow PDH/PDL SFP Stop-Hunt Fade**: Fade `0–40 pt` sweeps beyond PDH/PDL that reclaim inside `<= 4` bars on 5m; never fade deep `> 40 pt` 5m breaks.
@@ -42,14 +43,15 @@ Respond with **ONLY a single valid JSON object** matching this exact schema:
   "tools_used": ["mcp:groww_raw_tick", "mcp:option_chain_oi"],
   "active_trade": null,
   "card": {
+    "data_source_type": "snapshot_proxy",
     "setup": "SETUP CHANGED: <short label>",
     "action": "DO LONG | DO SHORT | DO HOLD | SCALE OUT | MOVE STOP TO BE | DO EXIT | DO WAIT",
     "groww_option": "Exact Groww 1-strike ITM CE/PE contract @ Rs <ltp> (Lot Rs <cost>)",
-    "absorption": "<wall / buyer-seller absorption read>",
-    "exhaustion": "<exhaustion / trapped-side read>",
-    "delta_flip": "<breadth / delta shift>",
-    "trapped_traders": "<who is trapped and where>",
-    "flow": "<option wall OI build/unwind + futures OI flow>",
+    "absorption": "<snapshot_proxy: 3m wall OI / VWAP defense read, never fake L2 prints>",
+    "exhaustion": "<snapshot_proxy: 3m range stall / OI unwind read>",
+    "delta_flip": "<snapshot_proxy: Top-10 breadth / 3m book ratio shift, not tick CVD>",
+    "trapped_traders": "<snapshot_proxy: trapped side inferred from VWAP + OI walls>",
+    "flow": "<snapshot_proxy: option wall OI build/unwind + 3m futures OI/vol delta>",
     "day_bias": "<TREND_UP | TREND_DOWN | RANGE | REVERSAL>",
     "plan": "<entry, SL, T1 50% scale, BE/15m trail plan>",
     "context": "<VWAP/SD, ORB, prior levels, v4 edge context>",

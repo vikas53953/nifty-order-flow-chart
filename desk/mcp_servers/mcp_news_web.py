@@ -70,3 +70,46 @@ def search_market_news(query: str = "NIFTY RBI", *, demo: bool = False) -> dict[
         "shocks_detected": False,
         "headlines": [],
     }
+
+
+def _main(argv: list[str] | None = None) -> int:
+    import argparse
+    from desk.mcp_servers.stdio_server import run_stdio_server
+
+    parser = argparse.ArgumentParser(description="Read-only News & Global Pulse MCP stdio server")
+    parser.add_argument("--demo", action="store_true", help="Serve deterministic demo pulse/news")
+    args = parser.parse_args(argv)
+    default_demo = bool(args.demo)
+
+    tools = {
+        "get_global_pulse": {
+            "description": "Read-only display-only Global Pulse (Nasdaq, VIX, USD/INR; veto_weight = 0).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_global_pulse(demo=bool(a.get("demo", default_demo))),
+        },
+        "search_market_news": {
+            "description": "Read-only market/policy headline scan for RBI/SEBI/macro shocks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "demo": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+            "handler": lambda a: search_market_news(
+                query=str(a.get("query") or "NIFTY RBI"),
+                demo=bool(a.get("demo", default_demo)),
+            ),
+        },
+    }
+    run_stdio_server(server_name="mcp_news_web", tools=tools)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
