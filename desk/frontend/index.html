@@ -753,11 +753,31 @@
 
           <!-- Tab 4: Journal -->
           <div class="drawer-panel" id="panel-journal">
+            <div class="section-h">Today's Guardrails (-60 pt / Max 4 Trades)</div>
+            <div class="kv-grid" id="journal-live-grid"></div>
+            <div class="section-h">Log Paper / Live Trade (Read-Only Journal)</div>
+            <form id="trade-log-form" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px;">
+              <select id="tl-dir" style="background:var(--bg-0);border:1px solid var(--border);color:var(--text-0);padding:6px 8px;border-radius:6px;font-size:12px;">
+                <option value="LONG">LONG</option>
+                <option value="SHORT">SHORT</option>
+              </select>
+              <select id="tl-mode" style="background:var(--bg-0);border:1px solid var(--border);color:var(--text-0);padding:6px 8px;border-radius:6px;font-size:12px;">
+                <option value="paper">Paper</option>
+                <option value="live">Live</option>
+              </select>
+              <input id="tl-pts" type="number" step="0.1" placeholder="P&amp;L pts (e.g. -35)" required style="background:var(--bg-0);border:1px solid var(--border);color:var(--text-0);padding:6px 8px;border-radius:6px;font-size:12px;" />
+              <input id="tl-contract" type="text" placeholder="Contract (optional)" style="background:var(--bg-0);border:1px solid var(--border);color:var(--text-0);padding:6px 8px;border-radius:6px;font-size:12px;" />
+              <input id="tl-note" type="text" placeholder="Note (e.g. VWAP reclaim)" style="grid-column:span 2;background:var(--bg-0);border:1px solid var(--border);color:var(--text-0);padding:6px 8px;border-radius:6px;font-size:12px;" />
+              <div style="grid-column:span 2;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span id="tl-status" style="font-size:11px;color:var(--text-2);">Logs to local SQLite trades</span>
+                <button class="btn btn-primary" id="tl-submit" type="submit">Log Trade</button>
+              </div>
+            </form>
             <div class="section-h">Dec 9-11 Verified Benchmark</div>
             <div class="kv-grid" id="journal-summary-grid"></div>
             <table class="desk-table">
               <thead>
-                <tr><th>Date</th><th>Dir</th><th>Pts</th><th>Note</th></tr>
+                <tr><th>Date</th><th>Dir</th><th>Pts</th><th>Mode / Note</th></tr>
               </thead>
               <tbody id="journal-trades-body"></tbody>
             </table>
@@ -893,24 +913,28 @@
 
       function renderOrderFlowCard(card) {
         if (!card || typeof card !== "object") return "";
+        const sourceType = card.data_source_type || "snapshot_proxy";
+        const badgeLabel = sourceType === "snapshot_proxy"
+          ? "SNAPSHOT PROXY (NO L2 TICK/CVD)"
+          : String(sourceType).toUpperCase();
         const rows = [
           ["Action", card.action],
           ["Direction", card.direction],
           ["Groww Option", card.groww_option, true],
-          ["Absorption", card.absorption],
-          ["Exhaustion", card.exhaustion],
-          ["Delta Flip", card.delta_flip],
-          ["Trapped Traders", card.trapped_traders],
-          ["Flow", card.flow],
+          ["Absorption (Snapshot Proxy)", card.absorption],
+          ["Exhaustion (Snapshot Proxy)", card.exhaustion],
+          ["Delta / Breadth Shift (Proxy)", card.delta_flip],
+          ["Trapped Traders (OI/VWAP Proxy)", card.trapped_traders],
+          ["OI / Vol Flow (3m Snapshot Proxy)", card.flow],
           ["Day Bias", card.day_bias],
           ["Context", card.context, true],
           ["Plan", card.plan, true],
         ];
         return `
-          <div class="of-card">
+          <div class="of-card" data-source-type="${esc(sourceType)}">
             <div class="of-card-head">
               <span>${esc(card.setup || "SETUP CHANGED — ORDER-FLOW CARD")}</span>
-              <span>VISUAL CARD</span>
+              <span class="pill pill-warn" style="font-size:10px;padding:1px 7px;">${esc(badgeLabel)}</span>
             </div>
             <div class="of-grid">
               ${rows.map(([lbl, val, full]) => `
@@ -919,6 +943,9 @@
                   <div class="of-val">${esc(val || "—")}</div>
                 </div>
               `).join("")}
+            </div>
+            <div style="margin-top:8px;font-size:10.5px;color:var(--text-2);border-top:1px solid var(--border);padding-top:6px;">
+              Data honesty: <code>snapshot_proxy</code> from Groww 3m REST (passive book qty &amp; 3m volume/OI delta — not L2 tick-level depth, CVD, or footprint).
             </div>
           </div>
         `;
@@ -981,8 +1008,10 @@
         document.getElementById("top-vwap").textContent = fmtPrice(snap.vwap);
 
         const b = snap.top10_breadth || {};
+        const flowType = snap.order_flow_data_type || "snapshot_proxy";
         const kv = [
           ["Symbol", snap.symbol || "NIFTY26DECFUT"],
+          ["Order-Flow Feed", `${flowType} (No L2/CVD)`],
           ["Futures LTP", snap.fut_ltp ?? "—"],
           ["Spot LTP", snap.spot_ltp ?? "—"],
           ["Basis", snap.basis ?? "—"],
@@ -991,6 +1020,8 @@
           ["Call Wall", snap.call_wall ?? "—"],
           ["Put Wall", snap.put_wall ?? "—"],
           ["ATM PCR", snap.atm_pcr ?? "—"],
+          ["Book Ratio (Proxy)", snap.book_sell_buy_ratio ?? "—"],
+          ["3m OI Delta (Proxy)", snap.fut_oi_3m ?? "—"],
           ["Top-10 Breadth", `${b.green ?? "—"}/${b.total ?? 10} Green`],
         ];
         document.getElementById("tape-kv-grid").innerHTML = kv.map(([k, v]) =>
@@ -1034,19 +1065,35 @@
           ].map(([k, v]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("");
 
           const s = journal.summary || {};
+          const todayPnl = Number(s.effective_today_net_pts ?? s.today_net_pts ?? 0);
+          const todayTrades = Number(s.today_trade_count ?? 0);
+          const maxTrades = Number(s.max_trades_per_day ?? 4);
+          const lossLockActive = Boolean(s.daily_loss_lock_active);
+          const tradesLockActive = Boolean(s.max_trades_lock_active);
+          document.getElementById("journal-live-grid").innerHTML = [
+            ["Today P&L", `${todayPnl >= 0 ? "+" : ""}${todayPnl.toFixed(1)} pts`, todayPnl <= -60 ? "color:var(--rose);" : ""],
+            ["Trades Today", `${todayTrades} / ${maxTrades}`, tradesLockActive ? "color:var(--amber);" : ""],
+            ["Loss Lock (-60)", lossLockActive ? "LOCKED" : "OK", lossLockActive ? "color:var(--rose);" : "color:var(--emerald);"],
+            ["4-Trade Guard", tradesLockActive ? "LOCKED" : "OK", tradesLockActive ? "color:var(--amber);" : "color:var(--emerald);"],
+          ].map(([k, v, st]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v" style="${st}">${esc(v)}</div></div>`).join("");
+
           document.getElementById("journal-summary-grid").innerHTML = [
             ["Benchmark Net", `+${s.benchmark_net_pts ?? 211.4} pts`],
             ["Trades (W/L)", `${s.benchmark_trade_count ?? 8} (${s.benchmark_wins ?? 5}W/${s.benchmark_losses ?? 3}L)`],
           ].map(([k, v]) => `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("");
 
-          document.getElementById("journal-trades-body").innerHTML = (journal.trades || []).map((t) => `
+          document.getElementById("journal-trades-body").innerHTML = (journal.trades || []).map((t) => {
+            const modeTag = t.mode ? `[${t.mode}] ` : "[bench] ";
+            const noteText = `${modeTag}${t.contract ? t.contract + " · " : ""}${t.note || ""}`.trim();
+            return `
             <tr>
               <td>${esc(t.date)}</td>
               <td>${esc(t.dir)}</td>
               <td class="${Number(t.pts) >= 0 ? "pts-pos" : "pts-neg"}">${Number(t.pts) >= 0 ? "+" : ""}${esc(t.pts)}</td>
-              <td>${esc(t.note)}</td>
+              <td>${esc(noteText)}</td>
             </tr>
-          `).join("");
+          `;
+          }).join("");
 
           updateFailoverUI(failover);
         } catch (err) {
@@ -1111,6 +1158,11 @@
           const b = JSON.parse(ev.data);
           const next = state.safetyBanners.filter((x) => x.code !== b.code).concat([b]);
           renderBanners(next);
+        });
+        es.addEventListener("trade_logged", (ev) => {
+          const d = JSON.parse(ev.data);
+          if (d.safety_banners) renderBanners(d.safety_banners);
+          loadDrawerData();
         });
         es.onerror = () => {
           document.getElementById("sse-dot").style.background = "var(--amber)";
@@ -1183,6 +1235,38 @@
         } catch (err) {
           st.textContent = "Error: " + err.message;
           st.style.color = "var(--rose)";
+        }
+      });
+
+      let tradeSubmitting = false;
+      document.getElementById("trade-log-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (tradeSubmitting) return;
+        const st = document.getElementById("tl-status");
+        const submitBtn = e.target.querySelector('button[type="submit"]');
+        tradeSubmitting = true;
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await api("POST", "/api/trades", {
+            dir: document.getElementById("tl-dir").value,
+            mode: document.getElementById("tl-mode").value,
+            pts: Number(document.getElementById("tl-pts").value),
+            contract: document.getElementById("tl-contract").value.trim() || null,
+            note: document.getElementById("tl-note").value.trim(),
+          });
+          document.getElementById("tl-pts").value = "";
+          document.getElementById("tl-contract").value = "";
+          document.getElementById("tl-note").value = "";
+          st.textContent = `Logged #${res.trade?.id ?? ""} · Day P&L ${Number(res.daily_pnl_pts || 0).toFixed(1)} pts`;
+          st.style.color = "var(--emerald)";
+          if (res.safety_banners) renderBanners(res.safety_banners);
+          await loadDrawerData();
+        } catch (err) {
+          st.textContent = "Error: " + err.message;
+          st.style.color = "var(--rose)";
+        } finally {
+          tradeSubmitting = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
 

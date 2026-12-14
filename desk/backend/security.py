@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 TRUSTED_FETCH_SITES = frozenset({"same-origin", "same-site", "none"})
 DAILY_LOSS_LOCK_PTS = -60.0
+MAX_TRADES_PER_DAY = 4
 
 
 def validate_loopback_host(host: str) -> str:
@@ -96,6 +97,7 @@ def evaluate_safety_banners(
     *,
     daily_pnl_pts: float = 0.0,
     feed_fresh: bool = True,
+    trades_today: int = 0,
 ) -> list[dict[str, Any]]:
     """Return non-blocking read-only warning banners (never suppresses AI reasoning)."""
     banners: list[dict[str, Any]] = []
@@ -107,6 +109,19 @@ def evaluate_safety_banners(
                 "title": "Daily Loss Lock (-60 pts)",
                 "message": (
                     f"Day P&L is {daily_pnl_pts:+.1f} pts (threshold {DAILY_LOSS_LOCK_PTS:.1f} pts). "
+                    "Hard read-only warning active; AI reasoning continues unfiltered."
+                ),
+                "non_blocking": True,
+            }
+        )
+    if trades_today >= MAX_TRADES_PER_DAY:
+        banners.append(
+            {
+                "code": "max_trades_lock",
+                "severity": "hard_warning",
+                "title": f"Max Trades/Day Lock ({trades_today}/{MAX_TRADES_PER_DAY})",
+                "message": (
+                    f"{trades_today} trades logged today (limit {MAX_TRADES_PER_DAY}/day). "
                     "Hard read-only warning active; AI reasoning continues unfiltered."
                 ),
                 "non_blocking": True,

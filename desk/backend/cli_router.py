@@ -2,16 +2,78 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from desk.backend.db import DeskDB
+from desk.mcp_servers.stdio_server import write_mcp_config_file
 
 VALID_CLIS = ("claude", "codex", "gemini")
+
+
+def _windows_extra_cli_dirs(env: dict[str, str] | None = None) -> list[str]:
+    """Return common Windows user install directories for claude/codex/gemini CLIs."""
+    e = env if env is not None else os.environ
+    dirs: list[str] = []
+    appdata = e.get("APPDATA")
+    userprofile = e.get("USERPROFILE")
+    localappdata = e.get("LOCALAPPDATA")
+    if appdata:
+        dirs.append(os.path.join(appdata, "npm"))
+    if userprofile:
+        dirs.append(os.path.join(userprofile, ".local", "bin"))
+        dirs.append(os.path.join(userprofile, ".claude", "local"))
+        dirs.append(os.path.join(userprofile, ".claude", "local", "node_modules", ".bin"))
+    if localappdata:
+        dirs.append(os.path.join(localappdata, "Programs", "claude"))
+    return dirs
+
+
+def resolve_cli_binary(
+    provider: str,
+    *,
+    is_windows: bool | None = None,
+    env: dict[str, str] | None = None,
+    which_fn: Callable[..., str | None] | None = None,
+    isfile_fn: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Resolve local CLI executable across PATH and common Windows install directories."""
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    e = env if env is not None else os.environ
+    _which = which_fn or shutil.which
+    _isfile = isfile_fn or os.path.isfile
+
+    if not win:
+        return _which(provider, path=e.get("PATH"))
+
+    extra_dirs = _windows_extra_cli_dirs(e)
+    base_path = e.get("PATH") or ""
+    sep = ";"
+    search_parts = [p for p in base_path.split(sep) if p]
+    for d in extra_dirs:
+        if d not in search_parts:
+            search_parts.append(d)
+    search_path = sep.join(search_parts)
+
+    candidates = (f"{provider}.exe", f"{provider}.cmd", f"{provider}.bat", provider)
+    for cand in candidates:
+        found = _which(cand, path=search_path)
+        if found:
+            return found
+
+    for d in extra_dirs:
+        for ext in (".exe", ".cmd", ".bat"):
+            full = os.path.join(d, f"{provider}{ext}")
+            if _isfile(full):
+                return full
+    return None
 
 PROVIDER_STATES = {
     "claude": "CLAUDE_PRIMARY",
@@ -31,14 +93,15 @@ NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON
   "tools_used": ["mcp:groww_raw_tick", "mcp:option_chain_oi"],
   "active_trade": null,
   "card": {
+    "data_source_type": "snapshot_proxy",
     "setup": "SETUP CHANGED: <short label>",
     "action": "DO LONG | DO SHORT | DO HOLD | SCALE OUT | MOVE STOP TO BE | DO EXIT | DO WAIT",
     "groww_option": "Exact Groww 1-strike ITM CE/PE contract @ Rs <ltp> (Lot Rs <cost>)",
-    "absorption": "<wall / buyer-seller absorption read>",
-    "exhaustion": "<exhaustion / trapped-side read>",
-    "delta_flip": "<breadth / delta shift>",
-    "trapped_traders": "<who is trapped and where>",
-    "flow": "<option wall OI build/unwind + futures OI flow>",
+    "absorption": "<snapshot_proxy: 3m wall OI / VWAP defense read, not L2 tick prints>",
+    "exhaustion": "<snapshot_proxy: 3m stall / OI unwind read>",
+    "delta_flip": "<snapshot_proxy: Top-10 breadth / 3m book ratio shift, not tick CVD>",
+    "trapped_traders": "<snapshot_proxy: trapped side from VWAP + OI walls>",
+    "flow": "<snapshot_proxy: option wall OI build/unwind + 3m futures OI/vol delta>",
     "day_bias": "<TREND_UP | TREND_DOWN | RANGE | REVERSAL>",
     "plan": "<entry, SL, T1 50% scale, BE/15m trail plan>",
     "context": "<VWAP/SD, ORB, prior levels, v4 edge context>",
@@ -47,6 +110,7 @@ NIFTY_TICK_OUTPUT_SCHEMA_INSTRUCTIONS = """Respond with ONLY a single valid JSON
 }
 Rules:
 - Set "card": null whenever "setup_changed" is false.
+- Groww 3m REST order-flow fields (totalBuyQty/totalSellQty, book_sell_buy_ratio, fut_volume, fut_oi_3m) are snapshot_proxy only (NOT L2 tick depth, CVD, or footprint); never hallucinate tick-level L2 prints.
 - When a trade is open (DO LONG / DO SHORT / DO HOLD / SCALE OUT / MOVE STOP TO BE), set "active_trade" to {"side": "LONG|SHORT", "entry": <num>, "sl": <num>, "t1": <num>, "t1_hit": <bool>, "trail_stop": <num|null>, "option_contract": "<str>"}; set "active_trade": null when flat or on DO EXIT.
 - Never omit "action_call", "order_flow_read", "setup_changed", "card", or "tools_used"."""
 
@@ -143,6 +207,7 @@ def build_intraday_session_memory(
     tick_snapshots: list[dict[str, Any]],
     messages: list[dict[str, Any]] | None = None,
     daily_pnl_pts: float = 0.0,
+    trades_today: int = 0,
     active_trade: dict[str, Any] | None = None,
     max_compact_ticks: int = MAX_COMPACT_TICK_HISTORY,
 ) -> dict[str, Any]:
@@ -189,13 +254,18 @@ def build_intraday_session_memory(
         )
 
     effective_trade = active_trade if active_trade is not None else infer_active_trade_from_messages(messages or [])
+    pnl_val = round(float(daily_pnl_pts), 2)
+    trades_val = int(trades_today)
 
     return {
         "ticks_today": len(tick_snapshots or []),
         "session_open": session_open,
         "orb_915_930": {"high": orb_high, "low": orb_low},
         "session_range": {"high": session_high, "low": session_low},
-        "daily_pnl_pts": round(float(daily_pnl_pts), 2),
+        "daily_pnl_pts": pnl_val,
+        "trades_today": trades_val,
+        "daily_loss_lock_active": pnl_val <= -60.0,
+        "max_trades_lock_active": trades_val >= 4,
         "active_trade": effective_trade,
         "compact_tick_history": compact_lines[-max_compact_ticks:],
     }
@@ -211,11 +281,15 @@ def _format_session_memory(session_memory: dict[str, Any] | str | None) -> str:
     srange = session_memory.get("session_range") or {}
     trade = session_memory.get("active_trade")
     ticks = session_memory.get("compact_tick_history") or []
+    pnl_val = session_memory.get("daily_pnl_pts", 0.0)
+    trades_val = session_memory.get("trades_today", 0)
+    loss_lock = "ACTIVE (-60 pt breach)" if session_memory.get("daily_loss_lock_active") else "OFF"
+    trades_lock = "ACTIVE (4/4 limit)" if session_memory.get("max_trades_lock_active") else "OFF"
     lines = [
         f"Ticks today: {session_memory.get('ticks_today', 0)} | Session Open: {session_memory.get('session_open')}",
         f"ORB (09:15-09:30 IST): High={orb.get('high')} / Low={orb.get('low')}",
         f"Session High/Low: High={srange.get('high')} / Low={srange.get('low')}",
-        f"Day P&L (pts): {session_memory.get('daily_pnl_pts', 0.0)}",
+        f"Day P&L (pts): {pnl_val} | Trades today: {trades_val}/4 | Loss Lock: {loss_lock} | Max-Trades Lock: {trades_lock}",
         f"Active Trade State: {json.dumps(trade, default=str) if trade else 'FLAT (no open trade)'}",
     ]
     if ticks:
@@ -414,6 +488,58 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
     return stripped
 
 
+def _default_subprocess_runner(
+    cmd: list[str],
+    *,
+    input: str | None = None,
+    text: bool = True,
+    capture_output: bool = True,
+    timeout: int | float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run CLI subprocess with Windows process-tree cleanup on timeout so failover never stalls."""
+    stdout_pipe = subprocess.PIPE if capture_output else None
+    stderr_pipe = subprocess.PIPE if capture_output else None
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if input is not None else None,
+        "stdout": stdout_pipe,
+        "stderr": stderr_pipe,
+        "text": text,
+    }
+    if text:
+        popen_kwargs["encoding"] = "utf-8"
+        popen_kwargs["errors"] = "replace"
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(input=input, timeout=timeout)
+    except BaseException:
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 class CLIFailoverRouter:
     """Routes AI turns across unmodified local CLIs: claude -> codex -> gemini with resetsAt recovery."""
 
@@ -425,12 +551,30 @@ class CLIFailoverRouter:
         timeout_sec: int = 45,
         clock_fn: Callable[[], float] | None = None,
         mcp_config_path: str | None = None,
+        demo: bool = False,
+        resolve_binaries: bool | None = None,
+        is_windows: bool | None = None,
     ) -> None:
         self.db = db
-        self.runner = runner or subprocess.run
+        self.runner = runner or _default_subprocess_runner
+        self._resolve_binaries = (runner is None) if resolve_binaries is None else bool(resolve_binaries)
+        self._is_windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
         self.timeout_sec = timeout_sec
         self.clock_fn = clock_fn or time.time
-        self.mcp_config_path = mcp_config_path
+        if mcp_config_path:
+            self.mcp_config_path: str | None = mcp_config_path
+        elif getattr(db, "db_path", None) and db.db_path != ":memory:":
+            default_cfg = os.path.join(
+                os.path.dirname(os.path.abspath(db.db_path)),
+                "mcp_servers.json",
+            )
+            self.mcp_config_path = write_mcp_config_file(
+                default_cfg,
+                db_path=db.db_path,
+                demo=demo,
+            )
+        else:
+            self.mcp_config_path = None
 
         self._lock = threading.RLock()
         self._cooldown_until: dict[str, float] = {}
@@ -457,19 +601,31 @@ class CLIFailoverRouter:
         session_id: str | None,
         prompt: str,
     ) -> list[str]:
+        exe = provider
+        if self._resolve_binaries:
+            resolved = resolve_cli_binary(provider, is_windows=self._is_windows)
+            if resolved:
+                exe = resolved
+
         if provider == "claude":
-            cmd = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
+            cmd = [exe, "-p", "--verbose", "--output-format", "stream-json"]
             if session_id:
                 cmd.extend(["--resume", session_id])
             if self.mcp_config_path:
                 cmd.extend(["--strict-mcp-config", "--mcp-config", self.mcp_config_path])
-            return cmd
-        if provider == "codex":
-            return ["codex", "exec", "--json"]
-        if provider == "gemini":
+        elif provider == "codex":
+            # Read prompt from stdin (`-`) and skip git-repo trust check so Windows launches cleanly
+            cmd = [exe, "exec", "--skip-git-repo-check", "--json", "-"]
+        elif provider == "gemini":
             # Pass prompt via stdin (`input=handoff_prompt`) to avoid Windows 8,191-char CLI arg overflow
-            return ["gemini", "-p", ""]
-        raise ValueError(f"Unsupported CLI provider: {provider}")
+            cmd = [exe, "-p", ""]
+        else:
+            raise ValueError(f"Unsupported CLI provider: {provider}")
+
+        if self._is_windows and exe.lower().endswith((".cmd", ".bat")):
+            # Leading unquoted `call` prevents cmd.exe /c from stripping quotes on spaced paths + quoted args
+            return ["cmd.exe", "/d", "/c", "call", *cmd]
+        return cmd
 
     def get_health_snapshot(self) -> dict[str, Any]:
         now = self.clock_fn()
@@ -486,6 +642,7 @@ class CLIFailoverRouter:
                 "active_provider": self._last_provider,
                 "state": self._last_state,
                 "failover_notice": self._last_failover_notice,
+                "mcp_config_path": self.mcp_config_path,
                 "providers": providers,
                 "quota_events": self.db.list_quota_events(limit=15),
             }
@@ -505,10 +662,13 @@ class CLIFailoverRouter:
         effective_memory = session_memory
         if effective_memory is None and bot_id == "nifty":
             ticks = self.db.list_today_tick_snapshots()
-            if ticks:
+            stats = self.db.get_today_trade_stats()
+            if ticks or stats["trade_count"] > 0 or stats["net_pts"] != 0.0:
                 effective_memory = build_intraday_session_memory(
                     tick_snapshots=ticks,
                     messages=recent_turns,
+                    daily_pnl_pts=stats["net_pts"],
+                    trades_today=stats["trade_count"],
                 )
 
         handoff_prompt = _build_handoff_prompt(
@@ -599,7 +759,9 @@ class CLIFailoverRouter:
                     )
                 else:
                     self.db.record_quota_event(provider, "error")
-                    failover_reasons.append(f"{provider} exited {returncode}")
+                    err_snippet = re.sub(r"\s+", " ", (stderr or stdout or "").strip())[:200]
+                    detail = f" ({err_snippet})" if err_snippet else ""
+                    failover_reasons.append(f"{provider} exited {returncode}{detail}")
                 continue
 
             # Provider succeeded

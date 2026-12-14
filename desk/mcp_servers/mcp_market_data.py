@@ -1,6 +1,7 @@
 """Read-only Market Data MCP server: raw Groww futures/option chain, Yahoo spot/BNF/VIX, VWAP/SD, Top-10 breadth."""
 from __future__ import annotations
 
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
@@ -65,6 +66,9 @@ def _demo_snapshot() -> dict[str, Any]:
         "ts_ist": _now_ist_str(),
         "feed_fresh": True,
         "symbol": "NIFTY26DECFUT",
+        "order_flow_data_type": "snapshot_proxy",
+        "order_flow_source": "groww_3m_rest_snapshot",
+        "l2_tick_depth_available": False,
         "fut_ltp": fut_ltp,
         "fut_high": 25962.0,
         "fut_low": 25884.0,
@@ -72,9 +76,32 @@ def _demo_snapshot() -> dict[str, Any]:
         "fut_oi_3m": 240.0,
         "fut_volume": 124500,
         "book_sell_buy_ratio": 0.78,
+        "order_flow_proxy": {
+            "data_type": "snapshot_proxy",
+            "l2_tick_depth_available": False,
+            "tick_cvd_available": False,
+            "total_buy_qty_snapshot": 250000.0,
+            "total_sell_qty_snapshot": 195000.0,
+            "book_sell_buy_ratio_proxy": 0.78,
+            "fut_volume_snapshot": 124500,
+            "fut_oi_3m_delta_proxy": 240.0,
+            "warning": (
+                "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
+                "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+            ),
+        },
         "spot_ltp": spot_ltp,
         "bank_nifty": {"price": 54120.5, "pct": 0.65},
         "india_vix": {"price": 13.8, "pct": -1.2, "first_30m_pct": -0.4},
+        "global_pulse": {
+            "display_only": True,
+            "veto_weight": 0,
+            "read_only": True,
+            "mode": "demo",
+            "nasdaq_fut": {"symbol": "NQ=F", "price": 21450.0, "change_pct": 0.35, "status": "Mildly positive"},
+            "india_vix": {"symbol": "^INDIAVIX", "value": 13.8, "change_pct": -0.4, "regime": "Balanced"},
+            "usdinr": {"symbol": "INR=X", "value": 84.82, "change_pct": 0.02, "status": "Flat"},
+        },
         "basis": round(fut_ltp - spot_ltp, 2),
         "vwap": 25928.0,
         "sd_bands": {
@@ -192,12 +219,64 @@ def _build_top10_breadth(ydata: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _load_last_db_fut_oi(db_path: str | None, symbol: str, today_str: str) -> float | None:
+    """Read the most recent today's fut_oi for `symbol` from SQLite tick_snapshots (cross-process MCP baseline)."""
+    if not db_path or db_path == ":memory:" or not os.path.isfile(db_path):
+        return None
+    import json
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT raw_json FROM tick_snapshots WHERE ts_ist LIKE ? ORDER BY id DESC LIMIT 10",
+                (f"{today_str}%",),
+            ).fetchall()
+        finally:
+            conn.close()
+        for (raw_json,) in rows:
+            try:
+                snap = json.loads(raw_json)
+            except Exception:
+                continue
+            if snap.get("symbol") == symbol and snap.get("fut_oi") is not None:
+                return float(snap["fut_oi"])
+    except Exception:
+        return None
+    return None
+
+
+def _build_global_pulse(ydata: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Build display-only Global Pulse (NQ=F, ^INDIAVIX, INR=X; veto_weight = 0) from Yahoo quotes."""
+    nq = ydata.get("NQ=F") or {}
+    vix = ydata.get("^INDIAVIX") or {}
+    fx = ydata.get("INR=X") or {}
+    nq_pct = round(float(nq["pct"]), 2) if nq.get("pct") is not None else None
+    nq_price = round(float(nq["price"]), 2) if nq.get("price") is not None else None
+    vix_val = round(float(vix["price"]), 2) if vix.get("price") is not None else None
+    vix_pct = round(float(vix["pct"]), 2) if vix.get("pct") is not None else None
+    fx_val = round(float(fx["price"]), 2) if fx.get("price") is not None else None
+    fx_pct = round(float(fx["pct"]), 2) if fx.get("pct") is not None else None
+    any_live = any(x is not None for x in (nq_pct, nq_price, vix_val, fx_val))
+    return {
+        "display_only": True,
+        "veto_weight": 0,
+        "read_only": True,
+        "mode": "live" if any_live else "live_unavailable",
+        "nasdaq_fut": {"symbol": "NQ=F", "price": nq_price, "change_pct": nq_pct},
+        "india_vix": {"symbol": "^INDIAVIX", "value": vix_val, "change_pct": vix_pct},
+        "usdinr": {"symbol": "INR=X", "value": fx_val, "change_pct": fx_pct},
+    }
+
+
 def get_raw_tick(
     *,
     demo: bool = False,
     now: datetime | None = None,
     timeout_sec: float = 8.0,
     fetchers: dict[str, Callable[..., Any]] | None = None,
+    db_path: str | None = None,
 ) -> dict[str, Any]:
     """Fetch raw 3-minute market sensor numbers ONLY (zero trade or wake-gate rules).
 
@@ -220,7 +299,7 @@ def get_raw_tick(
 
     base_symbol = _le.current_month_futures_symbol(now_ist)
     next_symbol = _le.next_month_futures_symbol(base_symbol)
-    yahoo_syms = ["^NSEI", "^NSEBANK", "^INDIAVIX"] + [s for s, _, _ in _le.TOP10]
+    yahoo_syms = ["^NSEI", "^NSEBANK", "^INDIAVIX", "NQ=F", "INR=X"] + [s for s, _, _ in _le.TOP10]
 
     errors: list[str] = []
     ydata: dict[str, dict[str, Any]] = {}
@@ -288,8 +367,14 @@ def get_raw_tick(
 
     oi_key = (active_symbol, today_str)
     with _CACHE_LOCK:
-        if fut_oi is not None and _LAST_FUT_OI is not None and _LAST_FUT_OI_KEY == oi_key:
-            fut_oi_3m = round(fut_oi - _LAST_FUT_OI, 1)
+        prev_oi: float | None = None
+        if _LAST_FUT_OI is not None and _LAST_FUT_OI_KEY == oi_key:
+            prev_oi = _LAST_FUT_OI
+        elif db_path:
+            prev_oi = _load_last_db_fut_oi(db_path, active_symbol, today_str)
+
+        if fut_oi is not None and prev_oi is not None:
+            fut_oi_3m = round(fut_oi - prev_oi, 1)
         else:
             fut_oi_3m = None
         if fut_oi is not None:
@@ -379,6 +464,9 @@ def get_raw_tick(
         "feed_fresh": feed_fresh,
         "option_chain_stale": option_chain_stale,
         "symbol": active_symbol,
+        "order_flow_data_type": "snapshot_proxy",
+        "order_flow_source": "groww_3m_rest_snapshot",
+        "l2_tick_depth_available": False,
         "fut_ltp": fut_ltp,
         "fut_high": fut_high,
         "fut_low": fut_low,
@@ -386,6 +474,20 @@ def get_raw_tick(
         "fut_oi_3m": fut_oi_3m,
         "fut_volume": fut_vol,
         "book_sell_buy_ratio": book_ratio,
+        "order_flow_proxy": {
+            "data_type": "snapshot_proxy",
+            "l2_tick_depth_available": False,
+            "tick_cvd_available": False,
+            "total_buy_qty_snapshot": buy_q if buy_q > 0 else None,
+            "total_sell_qty_snapshot": sell_q if sell_q > 0 else None,
+            "book_sell_buy_ratio_proxy": book_ratio,
+            "fut_volume_snapshot": fut_vol,
+            "fut_oi_3m_delta_proxy": fut_oi_3m,
+            "warning": (
+                "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
+                "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+            ),
+        },
         "spot_ltp": spot_ltp,
         "spot_open": spot_row.get("open"),
         "spot_prev_close": spot_row.get("prev_close"),
@@ -404,6 +506,7 @@ def get_raw_tick(
             if isinstance(vix_row, dict)
             else None
         ),
+        "global_pulse": _build_global_pulse(ydata),
         "basis": basis,
         "vwap": vwap_info.get("vwap") if vwap_info else None,
         "sd_bands": {
@@ -443,6 +546,8 @@ def get_option_chain_oi(*, demo: bool = False) -> dict[str, Any]:
     return {
         "ts_ist": snap["ts_ist"],
         "read_only": True,
+        "order_flow_data_type": "snapshot_proxy",
+        "l2_tick_depth_available": False,
         "atm_pcr": snap["atm_pcr"],
         "call_wall": snap["call_wall"],
         "put_wall": snap["put_wall"],
@@ -462,3 +567,54 @@ def get_top10_breadth(*, demo: bool = False) -> dict[str, Any]:
         "read_only": True,
         "top10_breadth": snap["top10_breadth"],
     }
+
+
+def _main(argv: list[str] | None = None) -> int:
+    import argparse
+    from desk.mcp_servers.stdio_server import run_stdio_server
+
+    parser = argparse.ArgumentParser(description="Read-only Nifty Market Data MCP stdio server")
+    parser.add_argument("--demo", action="store_true", help="Serve deterministic demo snapshots")
+    parser.add_argument("--db-path", default=None, help="Path to SQLite desk.db for prior OI baseline")
+    args = parser.parse_args(argv)
+    default_demo = bool(args.demo)
+    default_db = args.db_path
+
+    tools = {
+        "get_raw_tick": {
+            "description": "Fetch read-only 3m NIFTY futures/spot/VWAP/OI snapshot_proxy tick (not L2 tick depth/CVD).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_raw_tick(
+                demo=bool(a.get("demo", default_demo)),
+                db_path=default_db,
+            ),
+        },
+        "get_option_chain_oi": {
+            "description": "Fetch read-only Groww option chain walls, ATM PCR, and 1-strike ITM CE/PE.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_option_chain_oi(demo=bool(a.get("demo", default_demo))),
+        },
+        "get_top10_breadth": {
+            "description": "Fetch read-only Nifty Top-10 heavyweight breadth count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"demo": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "handler": lambda a: get_top10_breadth(demo=bool(a.get("demo", default_demo))),
+        },
+    }
+    run_stdio_server(server_name="mcp_market_data", tools=tools)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

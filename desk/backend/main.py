@@ -31,6 +31,7 @@ from desk.backend.security import (
 )
 from desk.backend.sse_hub import SSEHub
 from desk.mcp_servers import mcp_journal, mcp_market_data, mcp_news_web
+from desk.mcp_servers.stdio_server import write_mcp_config_file
 
 DESK_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_FRONTEND_HTML = os.path.join(DESK_ROOT, "frontend", "index.html")
@@ -362,6 +363,7 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                     ctx.daily_pnl_pts + mcp_journal.get_today_pnl_pts(db_path=ctx.db.db_path),
                     2,
                 )
+                trades_today = mcp_journal.get_today_trade_count(db_path=ctx.db.db_path)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -371,6 +373,9 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                         "port": ctx.port,
                         "demo": ctx.demo,
                         "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "daily_loss_lock_active": live_pnl <= mcp_journal.DAILY_LOSS_LOCK_PTS,
+                        "max_trades_lock_active": trades_today >= mcp_journal.MAX_TRADES_PER_DAY,
                         "active_provider": health["active_provider"],
                         "state": health["state"],
                         "failover": health,
@@ -394,9 +399,11 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                     ctx.daily_pnl_pts + mcp_journal.get_today_pnl_pts(db_path=ctx.db.db_path),
                     2,
                 )
+                trades_today = mcp_journal.get_today_trade_count(db_path=ctx.db.db_path)
                 banners = evaluate_safety_banners(
                     daily_pnl_pts=live_pnl,
                     feed_fresh=feed_fresh,
+                    trades_today=trades_today,
                 )
                 self._send_json(
                     HTTPStatus.OK,
@@ -405,16 +412,57 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                         "recent": recent,
                         "safety_banners": banners,
                         "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "daily_loss_lock_active": live_pnl <= mcp_journal.DAILY_LOSS_LOCK_PTS,
+                        "max_trades_lock_active": trades_today >= mcp_journal.MAX_TRADES_PER_DAY,
                     },
                 )
                 return
 
             if path == "/api/drawer/journal":
                 summary = mcp_journal.get_journal_summary(
-                    db_path=ctx.db.db_path, include_benchmark=True
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
                 )
                 trades = mcp_journal.list_trades(db_path=ctx.db.db_path, include_benchmark=True)
-                self._send_json(HTTPStatus.OK, {"summary": summary, "trades": trades})
+                live_pnl = summary["today_net_pts"]
+                trades_today = summary["today_trade_count"]
+                latest = ctx.db.get_latest_tick_snapshot()
+                feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
+                banners = evaluate_safety_banners(
+                    daily_pnl_pts=live_pnl,
+                    feed_fresh=feed_fresh,
+                    trades_today=trades_today,
+                )
+                summary = dict(summary)
+                summary["effective_today_net_pts"] = live_pnl
+                summary["daily_loss_lock_active"] = live_pnl <= mcp_journal.DAILY_LOSS_LOCK_PTS
+                summary["guardrails_active"] = (
+                    summary["daily_loss_lock_active"] or summary["max_trades_lock_active"]
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "summary": summary,
+                        "trades": trades,
+                        "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "safety_banners": banners,
+                    },
+                )
+                return
+
+            if path == "/api/trades":
+                date_filter = (qs.get("date") or [None])[0]
+                mode_filter = (qs.get("mode") or [None])[0]
+                trades = ctx.db.list_trades(date=date_filter, mode=mode_filter)
+                summary = mcp_journal.get_journal_summary(
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
+                )
+                self._send_json(HTTPStatus.OK, {"trades": trades, "summary": summary})
                 return
 
             if path == "/api/drawer/failover":
@@ -461,6 +509,67 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 body = self._read_json_body()
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if path in ("/api/trades", "/api/drawer/journal/trades"):
+                try:
+                    trade = ctx.db.add_trade(
+                        direction=body.get("dir") or body.get("direction") or "",
+                        pts=body.get("pts"),
+                        mode=body.get("mode", "paper"),
+                        date=body.get("date"),
+                        contract=body.get("contract"),
+                        entry_price=body.get("entry_price"),
+                        exit_price=body.get("exit_price"),
+                        note=body.get("note", ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                summary = mcp_journal.get_journal_summary(
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
+                )
+                live_pnl = summary["today_net_pts"]
+                trades_today = summary["today_trade_count"]
+                latest = ctx.db.get_latest_tick_snapshot()
+                feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
+                banners = evaluate_safety_banners(
+                    daily_pnl_pts=live_pnl,
+                    feed_fresh=feed_fresh,
+                    trades_today=trades_today,
+                )
+                summary = dict(summary)
+                summary["effective_today_net_pts"] = live_pnl
+                summary["daily_loss_lock_active"] = live_pnl <= mcp_journal.DAILY_LOSS_LOCK_PTS
+                summary["guardrails_active"] = (
+                    summary["daily_loss_lock_active"] or summary["max_trades_lock_active"]
+                )
+                for b in banners:
+                    ctx.sse_hub.publish("safety_banner", b)
+                ctx.sse_hub.publish(
+                    "trade_logged",
+                    {
+                        "trade": trade,
+                        "summary": summary,
+                        "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "safety_banners": banners,
+                    },
+                )
+                self._send_json(
+                    HTTPStatus.CREATED,
+                    {
+                        "ok": True,
+                        "trade": trade,
+                        "summary": summary,
+                        "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "safety_banners": banners,
+                    },
+                )
                 return
 
             if path == "/api/bots":
@@ -545,6 +654,42 @@ def _build_handler(ctx: DeskContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             parts = [p for p in path.split("/") if p]
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "trades":
+                try:
+                    trade_id = int(parts[2])
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Trade id must be an integer."})
+                    return
+                if not ctx.db.delete_trade(trade_id):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Trade {trade_id} not found"})
+                    return
+                summary = mcp_journal.get_journal_summary(
+                    db_path=ctx.db.db_path,
+                    include_benchmark=True,
+                    pnl_offset_pts=ctx.daily_pnl_pts,
+                )
+                live_pnl = summary["today_net_pts"]
+                trades_today = summary["today_trade_count"]
+                latest = ctx.db.get_latest_tick_snapshot()
+                feed_fresh = bool(latest.get("feed_fresh", True)) if latest else True
+                banners = evaluate_safety_banners(
+                    daily_pnl_pts=live_pnl,
+                    feed_fresh=feed_fresh,
+                    trades_today=trades_today,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "deleted": trade_id,
+                        "summary": summary,
+                        "daily_pnl_pts": live_pnl,
+                        "trades_today": trades_today,
+                        "safety_banners": banners,
+                    },
+                )
+                return
+
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "bots":
                 bot_id = parts[2]
                 try:
@@ -568,6 +713,7 @@ def create_desk_server(
     db_path: str | None = None,
     jsonl_path: str | None = None,
     playbooks_dir: str | None = None,
+    mcp_config_path: str | None = None,
     tick_fetcher: Callable[[], dict[str, Any]] | None = None,
     cli_runner: Callable[..., Any] | None = None,
     clock_fn: Callable[[], float] | None = None,
@@ -600,7 +746,21 @@ def create_desk_server(
     db = DeskDB(resolved_db, jsonl_path=resolved_jsonl)
     sse_hub = SSEHub()
     effective_runner = cli_runner or (_make_demo_cli_runner() if demo else None)
-    router = CLIFailoverRouter(db=db, runner=effective_runner, clock_fn=clock_fn)
+    resolved_mcp_config = mcp_config_path or write_mcp_config_file(
+        os.path.join(
+            os.path.dirname(os.path.abspath(resolved_db)),
+            "demo_mcp_servers.json" if demo else "mcp_servers.json",
+        ),
+        db_path=resolved_db,
+        demo=demo,
+    )
+    router = CLIFailoverRouter(
+        db=db,
+        runner=effective_runner,
+        clock_fn=clock_fn,
+        mcp_config_path=resolved_mcp_config,
+        demo=demo,
+    )
     orchestrator = DeskOrchestrator(
         db=db,
         router=router,
@@ -619,6 +779,7 @@ def create_desk_server(
                 float(daily_pnl_pts) + mcp_journal.get_today_pnl_pts(db_path=db.db_path),
                 2,
             ),
+            trades_today=mcp_journal.get_today_trade_count(db_path=db.db_path),
         ),
         interval_sec=180,
         sse_hub=sse_hub,
