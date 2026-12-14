@@ -869,7 +869,7 @@ class TestWindowsCLIDiscoveryCodexAndGlobalPulse(unittest.TestCase):
             codex_cmd = router._build_command("codex", session_id=None, prompt="hello")
             self.assertEqual(codex_cmd, ["codex", "exec", "--skip-git-repo-check", "--json", "-"])
 
-            # Patch resolve_cli_binary to return a .cmd wrapper on Windows
+            # Patch resolve_cli_binary to return a spaced .cmd wrapper on Windows
             import unittest.mock as mock
             router_win = CLIFailoverRouter(
                 db=db,
@@ -877,12 +877,13 @@ class TestWindowsCLIDiscoveryCodexAndGlobalPulse(unittest.TestCase):
                 resolve_binaries=True,
                 is_windows=True,
             )
+            spaced_cmd = r"C:\Users\Vikas Mittal\AppData\Roaming\npm\codex.cmd"
             with mock.patch(
                 "desk.backend.cli_router.resolve_cli_binary",
-                return_value=r"C:\Users\vikas\AppData\Roaming\npm\codex.cmd",
+                return_value=spaced_cmd,
             ):
                 wrapped = router_win._build_command("codex", session_id=None, prompt="hello")
-            self.assertEqual(wrapped[0:3], ["cmd.exe", "/c", r"C:\Users\vikas\AppData\Roaming\npm\codex.cmd"])
+            self.assertEqual(wrapped[0:5], ["cmd.exe", "/d", "/c", "call", spaced_cmd])
             self.assertIn("--skip-git-repo-check", wrapped)
             self.assertEqual(wrapped[-1], "-")
 

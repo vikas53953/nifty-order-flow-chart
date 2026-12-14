@@ -488,6 +488,55 @@ def _parse_codex_or_gemini_output(stdout: str) -> str:
     return stripped
 
 
+def _default_subprocess_runner(
+    cmd: list[str],
+    *,
+    input: str | None = None,
+    text: bool = True,
+    capture_output: bool = True,
+    timeout: int | float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run CLI subprocess with Windows process-tree cleanup on timeout so failover never stalls."""
+    stdout_pipe = subprocess.PIPE if capture_output else None
+    stderr_pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=stdout_pipe,
+        stderr=stderr_pipe,
+        text=text,
+    )
+    try:
+        out, err = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 class CLIFailoverRouter:
     """Routes AI turns across unmodified local CLIs: claude -> codex -> gemini with resetsAt recovery."""
 
@@ -504,7 +553,7 @@ class CLIFailoverRouter:
         is_windows: bool | None = None,
     ) -> None:
         self.db = db
-        self.runner = runner or subprocess.run
+        self.runner = runner or _default_subprocess_runner
         self._resolve_binaries = (runner is None) if resolve_binaries is None else bool(resolve_binaries)
         self._is_windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
         self.timeout_sec = timeout_sec
@@ -571,7 +620,8 @@ class CLIFailoverRouter:
             raise ValueError(f"Unsupported CLI provider: {provider}")
 
         if self._is_windows and exe.lower().endswith((".cmd", ".bat")):
-            return ["cmd.exe", "/c", *cmd]
+            # Leading unquoted `call` prevents cmd.exe /c from stripping quotes on spaced paths + quoted args
+            return ["cmd.exe", "/d", "/c", "call", *cmd]
         return cmd
 
     def get_health_snapshot(self) -> dict[str, Any]:
