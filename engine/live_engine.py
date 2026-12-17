@@ -41,6 +41,10 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import journal  # noqa: E402
+try:
+    import gocharting_feed  # noqa: E402
+except Exception:
+    gocharting_feed = None
 
 HDR = {"User-Agent": "Mozilla/5.0"}
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -1694,6 +1698,8 @@ def log_live_metrics(payload, log_file=METRICS_LOG_FILE):
         ib_reg = payload.get("ib_regime") or {}
         gap_pb = payload.get("gap_playbook") or {}
         tue_gb = payload.get("tuesday_gamma_blast") or {}
+        gc_fp = payload.get("gocharting_footprint") or {}
+        htf15 = payload.get("htf_15m_structure") or {}
 
         record = {
             "ts_ist": payload.get("time_ist"),
@@ -1728,6 +1734,14 @@ def log_live_metrics(payload, log_file=METRICS_LOG_FILE):
             "vix_regime": vix_reg.get("regime"),
             "gap_regime": gap_pb.get("regime"),
             "tuesday_gamma_blast": tue_gb.get("gamma_blast_active"),
+            "gc_fp_status": gc_fp.get("status"),
+            "gc_fp_delta_3m": gc_fp.get("delta_3m"),
+            "gc_fp_imbalance_bias": gc_fp.get("active_imbalance_bias"),
+            "htf_15m_source": htf15.get("source"),
+            "htf_15m_structure": htf15.get("structure"),
+            "htf_15m_bos": htf15.get("bos_signal"),
+            "htf_15m_zone": (htf15.get("range") or {}).get("zone"),
+            "htf_15m_auction": (htf15.get("amt") or {}).get("auction_state"),
         }
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
         with open(log_file, "a", encoding="utf-8") as f:
@@ -2115,6 +2129,7 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
         c1m_fut = ex.submit(fetch_groww_candles, base_symbol, "daily", 1)
         c5m_fut = ex.submit(fetch_groww_candles, base_symbol, "weekly", 5)
         daily_fut = ex.submit(fetch_yahoo_daily_history, "^NSEI", "3mo")
+        gc_fut = ex.submit(gocharting_feed.fetch_gocharting_snapshot, None, 2.0) if gocharting_feed else None
         yfuts = {ex.submit(fetch_yahoo, s): s for s in yahoo_syms}
 
         curr_fq = fq_fut.result()
@@ -2126,6 +2141,10 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
         candles_1m = c1m_fut.result()
         candles_5m_wk = c5m_fut.result()
         daily_bars = daily_fut.result()
+        try:
+            gc_snap = gc_fut.result() if gc_fut else None
+        except Exception:
+            gc_snap = None
         for f in yfuts:
             sym, val = f.result()
             if val is not None:
@@ -2412,6 +2431,49 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
     if "14:25" <= hhmm <= "14:50":
         flags.append("230PM_INSTITUTIONAL_COVERING_WINDOW")
 
+    # GoCharting 1m Footprint & 15m HTF Swing/Range/AMT Structure
+    gc_footprint = (gc_snap or {}).get("footprint") or {
+        "available": False,
+        "authenticated": False,
+        "status": "MODULE_UNAVAILABLE" if gocharting_feed is None else "CDP_UNAVAILABLE",
+        "source": "none",
+        "bars": [],
+        "last_bar_delta": None,
+    }
+    htf_15m_struct = (gc_snap or {}).get("htf_15m") or {"available": False, "source": "none"}
+    if not htf_15m_struct.get("available") and gocharting_feed is not None:
+        fallback_15m = gocharting_feed.groww_candles_to_15m_bars(candles_5m_wk or candles_1m or [])
+        if fallback_15m:
+            htf_15m_struct = gocharting_feed.analyze_htf_15m_structure(
+                fallback_15m, source="groww_15m_resampled"
+            )
+
+    if gc_footprint.get("available"):
+        for sig in gc_footprint.get("absorption_signals") or []:
+            flags.append(f"GC_FOOTPRINT_{sig}")
+        if gc_footprint.get("active_imbalance_bias") == "BUY_STACKED":
+            flags.append(f"GC_STACKED_BUY_IMBALANCE (3m delta {gc_footprint.get('delta_3m'):+.0f})")
+        elif gc_footprint.get("active_imbalance_bias") == "SELL_STACKED":
+            flags.append(f"GC_STACKED_SELL_IMBALANCE (3m delta {gc_footprint.get('delta_3m'):+.0f})")
+        if gc_footprint.get("trapped_side") in ("TRAPPED_SHORTS", "TRAPPED_LONGS"):
+            flags.append(f"GC_FOOTPRINT_{gc_footprint['trapped_side']}")
+
+    if htf_15m_struct.get("available"):
+        if htf_15m_struct.get("bos_signal"):
+            flags.append(f"HTF_15M_{htf_15m_struct['bos_signal']}")
+        r_zone = (htf_15m_struct.get("range") or {}).get("zone")
+        if r_zone == "LOWER_QUARTILE_DISCOUNT":
+            flags.append(f"HTF_15M_RANGE_DISCOUNT ({(htf_15m_struct.get('range') or {}).get('price_pos_pct')}%)")
+        elif r_zone == "UPPER_QUARTILE_PREMIUM":
+            flags.append(f"HTF_15M_RANGE_PREMIUM ({(htf_15m_struct.get('range') or {}).get('price_pos_pct')}%)")
+        amt15 = htf_15m_struct.get("amt") or {}
+        if amt15.get("poor_high") and amt15.get("poor_high_level"):
+            flags.append(f"HTF_15M_POOR_HIGH ({amt15['poor_high_level']})")
+        if amt15.get("poor_low") and amt15.get("poor_low_level"):
+            flags.append(f"HTF_15M_POOR_LOW ({amt15['poor_low_level']})")
+        if amt15.get("auction_state") in ("FAILED_AUCTION_HIGH", "FAILED_AUCTION_LOW"):
+            flags.append(f"HTF_15M_{amt15['auction_state']}")
+
     # Example lot sizing preview (for standard 30-pt stop)
     long_opt = ((oc_summary or {}).get("groww_options") or {}).get("long_pick") or {}
     sizing_preview = calculate_position_size(
@@ -2465,6 +2527,8 @@ def run(symbol="AUTO", state_file=STATE_FILE, risk_config_file=RISK_CONFIG_FILE,
         "tuesday_gamma_blast": tuesday_gamma_blast,
         "tod_calendar": tod_calendar,
         "amt_and_absorption": amt_and_absorption,
+        "gocharting_footprint": gc_footprint,
+        "htf_15m_structure": htf_15m_struct,
         "trade_state": state["trade_state"],
         "risk_guardrails": {
             "config": risk_cfg,
