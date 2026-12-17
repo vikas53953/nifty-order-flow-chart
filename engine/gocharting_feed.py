@@ -849,6 +849,17 @@ def _resolve_cdp_urls(cdp_urls: list[str] | tuple[str, ...] | None = None) -> li
     return list(DEFAULT_CDP_URLS)
 
 
+def _is_nifty_instrument(combo_key: str | None) -> bool:
+    """Ensure a GoCharting chart instrument is Nifty (excluding BankNifty/FinNifty/MidcpNifty)."""
+    ck = str(combo_key or "").upper()
+    if "NIFTY" not in ck:
+        return False
+    for other in ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYIT"):
+        if other in ck:
+            return False
+    return True
+
+
 def _is_gocharting_url(url: str | None) -> bool:
     """Strictly validate that a Chrome tab URL belongs to gocharting.com."""
     if not url:
@@ -931,13 +942,16 @@ def fetch_gocharting_snapshot(
             continue
         if not isinstance(data, dict) or not data.get("ok"):
             continue
-        interval = str(data.get("interval") or "")
+        if not _is_nifty_instrument(data.get("comboKey")):
+            continue
+        interval = str(data.get("interval") or "").lower()
         url_str = str(data.get("url") or "")
-        if "-QR5t7Dmu" in url_str or interval == "1m":
+        if interval == "1m":
             if tab_1m is None or "-QR5t7Dmu" in url_str:
                 tab_1m = data
         elif interval == "15m":
-            tab_15m = data
+            if tab_15m is None:
+                tab_15m = data
 
     # Build footprint section from Tab 1 (1m)
     if tab_1m:

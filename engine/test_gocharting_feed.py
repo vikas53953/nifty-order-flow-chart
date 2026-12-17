@@ -185,6 +185,22 @@ class TestCDPFallback(unittest.TestCase):
         self.assertFalse(gcf._is_gocharting_url("https://gocharting.com.evil.com/terminal"))
         self.assertFalse(gcf._is_gocharting_url("javascript:gocharting.com"))
 
+    def test_non_nifty_and_wrong_interval_tabs_are_ignored(self):
+        targets = [
+            {"type": "page", "url": "https://gocharting.com/terminal?ticker=NSE:BANKNIFTY-I", "webSocketDebuggerUrl": "ws://1"},
+            {"type": "page", "url": "https://gocharting.com/terminal/chart/-QR5t7Dmu", "webSocketDebuggerUrl": "ws://2"},
+        ]
+        eval_results = {
+            "ws://1": {"ok": True, "comboKey": "NSE:FUTURE:BANKNIFTY-I", "interval": "15m", "url": targets[0]["url"], "bars": []},
+            "ws://2": {"ok": True, "comboKey": "NSE:FUTURE:NIFTY-I", "interval": "5m", "url": targets[1]["url"], "bars": []},
+        }
+        with patch.object(gcf, "_cdp_list_targets", return_value=targets), \
+             patch.object(gcf, "_cdp_eval", side_effect=lambda ws, *a, **kw: eval_results[ws]):
+            snap = gcf.fetch_gocharting_snapshot(cdp_urls=["http://127.0.0.1:29229"], timeout=0.5)
+        self.assertFalse(snap["footprint"]["available"])
+        self.assertEqual(snap["footprint"]["status"], "NO_1M_TAB")
+        self.assertFalse(snap["htf_15m"]["available"])
+
 
 if __name__ == "__main__":
     unittest.main()
