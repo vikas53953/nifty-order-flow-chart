@@ -464,11 +464,23 @@ def analyze_footprint_bars(
             # Diagonal imbalances:
             # Buy imbalance at level i: ask/buy_vol[i] >= ratio * bid/sell_vol[i-1]
             # Sell imbalance at level i: bid/sell_vol[i] >= ratio * ask/buy_vol[i+1]
+            # Only compare strictly adjacent price steps and reset stacks across price gaps.
+            diffs = [
+                round(levels[j][0] - levels[j - 1][0], 6)
+                for j in range(1, len(levels))
+                if levels[j][0] > levels[j - 1][0]
+            ]
+            price_step = min(diffs) if diffs else (1.0 / div)
+            adj_tol = price_step * 1.05
+
             cur_buy_stack = 0
             cur_sell_stack = 0
             for i, (px, bv, sv) in enumerate(levels):
+                adj_prev = i > 0 and (px - levels[i - 1][0]) <= adj_tol
+                if not adj_prev:
+                    cur_buy_stack = 0
                 is_buy_imb = False
-                if i > 0:
+                if adj_prev:
                     prev_sv = levels[i - 1][2]
                     if bv >= min_imbalance_vol and (prev_sv == 0 or bv >= imbalance_ratio * prev_sv):
                         is_buy_imb = True
@@ -479,8 +491,11 @@ def analyze_footprint_bars(
                 else:
                     cur_buy_stack = 0
 
+                if i > 0 and not adj_prev:
+                    cur_sell_stack = 0
+                adj_next = (i + 1 < len(levels)) and (levels[i + 1][0] - px) <= adj_tol
                 is_sell_imb = False
-                if i + 1 < len(levels):
+                if adj_next:
                     next_bv = levels[i + 1][1]
                     if sv >= min_imbalance_vol and (next_bv == 0 or sv >= imbalance_ratio * next_bv):
                         is_sell_imb = True

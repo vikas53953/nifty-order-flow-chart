@@ -109,6 +109,25 @@ class TestFootprintParser(unittest.TestCase):
         self.assertEqual(out["delta_5m"], 800.0)
         self.assertEqual(out["window_cum_delta"], 800.0)
 
+    def test_price_gap_breaks_imbalance_stack(self):
+        # Levels 25548, 25549, 25550 (gap to 25553, 25554) should NOT form a 3-level stack across the gap
+        bars = [
+            {"date_str": "2026-12-17T10:05:00+05:30", "open": 25548, "high": 25554, "low": 25548, "close": 25554, "volume": 2000}
+        ]
+        raw_fp = {
+            "2026-12-17T10:05:00+05:30": [
+                [255480, [1, 50], [1, 20]],
+                [255490, [5, 500], [1, 20]],
+                [255500, [5, 500], [1, 20]],
+                [255530, [5, 500], [1, 20]],
+                [255540, [5, 500], [1, 20]],
+            ]
+        }
+        out = gcf.analyze_footprint_bars(bars, raw_fp, price_divisor=10.0)
+        self.assertTrue(out["available"])
+        self.assertEqual(out["bars"][0]["stacked_buy_imbalances"], 2)
+        self.assertEqual(out["active_imbalance_bias"], "BALANCED")
+
 
 class TestHTF15mStructure(unittest.TestCase):
     def _make_15m_bars(self, ohlc_list):
