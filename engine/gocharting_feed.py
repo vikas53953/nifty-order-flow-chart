@@ -605,8 +605,12 @@ def analyze_footprint_bars(
 # ---------------------------------------------------------------------------
 
 def groww_candles_to_15m_bars(candles: list[Any]) -> list[dict[str, Any]]:
-    """Resample Groww [ts_sec, o, h, l, c, vol] candles into 15-minute IST bars."""
-    buckets: dict[int, list[Any]] = {}
+    """Resample Groww [ts_sec, o, h, l, c, vol] candles into 15-minute IST bars.
+
+    Groww FNO intraday candles report cumulative session volume; detect and
+    convert cumulative volume to per-bar delta per IST day before summing.
+    """
+    parsed: list[tuple[str, datetime.datetime, Any, float]] = []
     for row in candles or []:
         if not isinstance(row, (list, tuple)) or len(row) < 5:
             continue
@@ -615,25 +619,49 @@ def groww_candles_to_15m_bars(candles: list[Any]) -> list[dict[str, Any]]:
             ts //= 1000
         dt = datetime.datetime.fromtimestamp(ts, IST)
         mins = dt.hour * 60 + dt.minute
-        # Align to NSE 09:15 session 15-minute grid
-        offset = mins - (9 * 60 + 15)
-        if offset < 0:
+        if mins < 9 * 60 + 15:
             continue
-        b_min = (9 * 60 + 15) + (offset // 15) * 15
-        b_dt = dt.replace(hour=b_min // 60, minute=b_min % 60, second=0, microsecond=0)
-        key = int(b_dt.timestamp())
-        buckets.setdefault(key, []).append((b_dt, row))
+        raw_v = float(row[5]) if len(row) > 5 and row[5] is not None else 0.0
+        parsed.append((dt.strftime("%Y-%m-%d"), dt, row, raw_v))
+
+    # Group by IST trading day and de-cumulate if monotonically non-decreasing
+    by_day: dict[str, list[tuple[datetime.datetime, Any, float]]] = {}
+    for dstr, dt, row, raw_v in parsed:
+        by_day.setdefault(dstr, []).append((dt, row, raw_v))
+
+    buckets: dict[int, list[tuple[datetime.datetime, Any, float]]] = {}
+    for dstr in sorted(by_day.keys()):
+        day_rows = sorted(by_day[dstr], key=lambda x: x[0])
+        vols = [x[2] for x in day_rows]
+        is_cumulative = (
+            len(vols) >= 3
+            and all(vols[i] <= vols[i + 1] for i in range(len(vols) - 1))
+            and vols[-1] > vols[0]
+        )
+        prev_v = 0.0
+        for idx, (dt, row, raw_v) in enumerate(day_rows):
+            if is_cumulative:
+                bar_v = raw_v if idx == 0 else max(raw_v - prev_v, 0.0)
+                prev_v = raw_v
+            else:
+                bar_v = max(raw_v, 0.0)
+            mins = dt.hour * 60 + dt.minute
+            offset = mins - (9 * 60 + 15)
+            b_min = (9 * 60 + 15) + (offset // 15) * 15
+            b_dt = dt.replace(hour=b_min // 60, minute=b_min % 60, second=0, microsecond=0)
+            key = int(b_dt.timestamp())
+            buckets.setdefault(key, []).append((b_dt, row, bar_v))
 
     out: list[dict[str, Any]] = []
     for key in sorted(buckets.keys()):
         items = buckets[key]
         b_dt = items[0][0]
-        rows = [r for _, r in items]
+        rows = [r for _, r, _ in items]
         o = float(rows[0][1])
         h = max(float(r[2]) for r in rows)
         l = min(float(r[3]) for r in rows)
         c = float(rows[-1][4])
-        v = sum(float(r[5]) if len(r) > 5 and r[5] is not None else 0.0 for r in rows)
+        v = sum(bv for _, _, bv in items)
         out.append({
             "date_str": b_dt.isoformat(),
             "open": round(o, 2),

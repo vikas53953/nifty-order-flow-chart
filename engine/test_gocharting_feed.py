@@ -154,7 +154,7 @@ class TestHTF15mStructure(unittest.TestCase):
         self.assertEqual(htf["range"]["zone"], "LOWER_QUARTILE_DISCOUNT")
 
     def test_resample_groww_candles_to_15m(self):
-        # 6 x 5-minute Groww candles [ts_sec, o, h, l, c, vol] -> 2 x 15-minute bars
+        # 6 x 5-minute Groww candles with cumulative intraday volume -> 2 x 15-minute bars (3000 vol each)
         base_ts = 1797479100  # 2026-12-17 09:15:00 IST
         candles = [
             [base_ts + i * 300, 25500 + i, 25510 + i, 25495 + i, 25505 + i, 1000 * (i + 1)]
@@ -166,7 +166,8 @@ class TestHTF15mStructure(unittest.TestCase):
         self.assertEqual(bars_15m[0]["high"], 25512.0)
         self.assertEqual(bars_15m[0]["low"], 25495.0)
         self.assertEqual(bars_15m[0]["close"], 25507.0)
-        self.assertEqual(bars_15m[0]["volume"], 6000.0)
+        self.assertEqual(bars_15m[0]["volume"], 3000.0)
+        self.assertEqual(bars_15m[1]["volume"], 3000.0)
 
 
 class TestCDPFallback(unittest.TestCase):
