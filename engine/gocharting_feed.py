@@ -753,6 +753,7 @@ def analyze_htf_15m_structure(
     pivot_left: int = 2,
     pivot_right: int = 2,
     range_lookback: int = 20,
+    now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Compute 15m swing highs/lows, market structure (BOS/CHoCH), range, and AMT levels."""
     if not bars_15m or len(bars_15m) < 3:
@@ -838,14 +839,42 @@ def analyze_htf_15m_structure(
 
     vah = vp["vah"]
     val = vp["val"]
+
+    # Check if the latest 15m candle is still open/forming; never count an open candle
+    # as a completed close for 2-bar AMT acceptance outside VAH/VAL.
+    now_ist = (now.astimezone(IST) if (now and now.tzinfo) else (now.replace(tzinfo=IST) if now else datetime.datetime.now(IST)))
+    last_bar_forming = False
+    last_dstr = str(last_bar.get("date_str") or "")
+    if last_dstr:
+        try:
+            lb_dt = datetime.datetime.fromisoformat(last_dstr)
+            if lb_dt.tzinfo is None:
+                lb_dt = lb_dt.replace(tzinfo=IST)
+            else:
+                lb_dt = lb_dt.astimezone(IST)
+            elapsed_sec = (now_ist - lb_dt).total_seconds()
+            if 0 <= elapsed_sec < 15 * 60:
+                last_bar_forming = True
+        except Exception:
+            last_bar_forming = False
+
+    closed_bars = bars_15m[:-1] if last_bar_forming else bars_15m
     auction_state = "IN_BALANCE"
     if vah is not None and val is not None:
         if last_close > vah:
-            prev_close = float(bars_15m[-2]["close"]) if len(bars_15m) >= 2 else last_close
-            auction_state = "ACCEPTANCE_ABOVE_VAH" if prev_close > vah else "IMBALANCE_UP"
+            two_closed_above = (
+                len(closed_bars) >= 2
+                and float(closed_bars[-1]["close"]) > vah
+                and float(closed_bars[-2]["close"]) > vah
+            )
+            auction_state = "ACCEPTANCE_ABOVE_VAH" if two_closed_above else "IMBALANCE_UP"
         elif last_close < val:
-            prev_close = float(bars_15m[-2]["close"]) if len(bars_15m) >= 2 else last_close
-            auction_state = "ACCEPTANCE_BELOW_VAL" if prev_close < val else "IMBALANCE_DOWN"
+            two_closed_below = (
+                len(closed_bars) >= 2
+                and float(closed_bars[-1]["close"]) < val
+                and float(closed_bars[-2]["close"]) < val
+            )
+            auction_state = "ACCEPTANCE_BELOW_VAL" if two_closed_below else "IMBALANCE_DOWN"
         else:
             # Check failed auction at extremes
             if float(last_bar["high"]) > vah and last_close <= vah:

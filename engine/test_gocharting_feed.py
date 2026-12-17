@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for GoCharting CDP footprint reader and 15m HTF swing/range/AMT analyzer."""
+import datetime
 import os
 import sys
 import unittest
@@ -205,6 +206,25 @@ class TestHTF15mStructure(unittest.TestCase):
         self.assertEqual(bars_15m[0]["close"], 25507.0)
         self.assertEqual(bars_15m[0]["volume"], 3000.0)
         self.assertEqual(bars_15m[1]["volume"], 3000.0)
+
+    def test_forming_15m_candle_does_not_claim_premature_acceptance(self):
+        # 4 heavy bars building value around 25550, 1 closed bar above VAH (10:15), 1 forming bar above VAH (10:30, now=10:35)
+        ohlc = [
+            (25545, 25560, 25540, 25550, 40000),
+            (25550, 25562, 25542, 25552, 40000),
+            (25552, 25560, 25544, 25548, 40000),
+            (25548, 25558, 25542, 25550, 40000),
+            (25555, 25610, 25555, 25605, 10000),
+            (25605, 25620, 25600, 25618, 5000),
+        ]
+        bars = self._make_15m_bars(ohlc)  # last bar starts at 10:30 IST
+        ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        now_forming = datetime.datetime(2026, 12, 17, 10, 35, tzinfo=ist)
+        htf_forming = gcf.analyze_htf_15m_structure(bars, now=now_forming)
+        self.assertEqual(htf_forming["amt"]["auction_state"], "IMBALANCE_UP")
+        now_closed = datetime.datetime(2026, 12, 17, 10, 46, tzinfo=ist)
+        htf_closed = gcf.analyze_htf_15m_structure(bars, now=now_closed)
+        self.assertEqual(htf_closed["amt"]["auction_state"], "ACCEPTANCE_ABOVE_VAH")
 
 
 class TestCDPFallback(unittest.TestCase):
