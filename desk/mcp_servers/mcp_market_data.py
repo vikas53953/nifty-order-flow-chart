@@ -8,6 +8,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from engine import live_engine as _le
+try:
+    from engine import gocharting_feed as _gcf
+except Exception:
+    _gcf = None
 
 IST = timezone(timedelta(hours=5, minutes=30))
 LOT_SIZE = 65
@@ -311,6 +315,7 @@ def get_raw_tick(
         oc_fut = ex.submit(fn_option_chain)
         c1m_fut = ex.submit(fn_groww_candles, base_symbol, "daily", 1)
         c5m_fut = ex.submit(fn_groww_candles, base_symbol, "weekly", 5)
+        gc_fut = ex.submit(_gcf.fetch_gocharting_snapshot, None, 2.0) if _gcf else None
         yfuts = {ex.submit(fn_yahoo, sym): sym for sym in yahoo_syms}
 
         curr_fq = _safe_future_result(fq_fut, "futures_quote", errors, timeout=timeout_sec, default=None)
@@ -318,6 +323,7 @@ def get_raw_tick(
         oc_raw = _safe_future_result(oc_fut, "option_chain", errors, timeout=timeout_sec, default=None)
         candles_1m = _safe_future_result(c1m_fut, "groww_1m_candles", errors, timeout=timeout_sec, default=[]) or []
         candles_5m_wk = _safe_future_result(c5m_fut, "groww_5m_weekly_candles", errors, timeout=timeout_sec, default=[]) or []
+        gc_snap = _safe_future_result(gc_fut, "gocharting_cdp", errors, timeout=min(timeout_sec, 2.5), default=None) if gc_fut else None
 
         for fut, sym in yfuts.items():
             res = _safe_future_result(fut, f"yahoo:{sym}", errors, timeout=timeout_sec, default=(sym, None))
@@ -459,13 +465,24 @@ def get_raw_tick(
     option_chain_stale = bool(oc_summary.get("stale_cache")) if oc_summary else True
     feed_fresh = bool(fut_ltp is not None and fut_ltp > 0)
 
+    gc_fp = (gc_snap or {}).get("footprint") if isinstance(gc_snap, dict) else None
+    gc_htf_15m = (gc_snap or {}).get("htf_15m") if isinstance(gc_snap, dict) else None
+    if (not gc_htf_15m or not gc_htf_15m.get("available")) and _gcf is not None:
+        fb_15m = _gcf.groww_candles_to_15m_bars(candles_5m_wk or candles_1m or [])
+        if fb_15m:
+            gc_htf_15m = _gcf.analyze_htf_15m_structure(fb_15m, source="groww_15m_resampled")
+
+    fp_live = bool(gc_fp and gc_fp.get("available"))
+    of_data_type = "gocharting_live_footprint" if fp_live else "snapshot_proxy"
+    of_source = "gocharting_live_footprint_cdp" if fp_live else "groww_3m_rest_snapshot"
+
     return {
         "ts_ist": _now_ist_str(now_ist),
         "feed_fresh": feed_fresh,
         "option_chain_stale": option_chain_stale,
         "symbol": active_symbol,
-        "order_flow_data_type": "snapshot_proxy",
-        "order_flow_source": "groww_3m_rest_snapshot",
+        "order_flow_data_type": of_data_type,
+        "order_flow_source": of_source,
         "l2_tick_depth_available": False,
         "fut_ltp": fut_ltp,
         "fut_high": fut_high,
@@ -475,19 +492,25 @@ def get_raw_tick(
         "fut_volume": fut_vol,
         "book_sell_buy_ratio": book_ratio,
         "order_flow_proxy": {
-            "data_type": "snapshot_proxy",
+            "data_type": of_data_type,
             "l2_tick_depth_available": False,
-            "tick_cvd_available": False,
+            "tick_cvd_available": fp_live,
             "total_buy_qty_snapshot": buy_q if buy_q > 0 else None,
             "total_sell_qty_snapshot": sell_q if sell_q > 0 else None,
             "book_sell_buy_ratio_proxy": book_ratio,
             "fut_volume_snapshot": fut_vol,
             "fut_oi_3m_delta_proxy": fut_oi_3m,
             "warning": (
-                "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
-                "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+                "Live GoCharting 1m footprint delta/imbalances/POC active via CDP."
+                if fp_live
+                else (
+                    "Groww 3m REST snapshot_proxy only (spoofable passive totalBuyQty/totalSellQty, "
+                    "cumulative volume, 3m OI delta). NOT L2 tick-level depth, CVD, or footprint."
+                )
             ),
         },
+        "gocharting_footprint": gc_fp or {"available": False, "status": "CDP_UNAVAILABLE"},
+        "htf_15m_structure": gc_htf_15m or {"available": False, "source": "none"},
         "spot_ltp": spot_ltp,
         "spot_open": spot_row.get("open"),
         "spot_prev_close": spot_row.get("prev_close"),
