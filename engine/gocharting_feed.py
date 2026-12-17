@@ -849,6 +849,20 @@ def _resolve_cdp_urls(cdp_urls: list[str] | tuple[str, ...] | None = None) -> li
     return list(DEFAULT_CDP_URLS)
 
 
+def _is_gocharting_url(url: str | None) -> bool:
+    """Strictly validate that a Chrome tab URL belongs to gocharting.com."""
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "gocharting.com" or host.endswith(".gocharting.com")
+
+
 def fetch_gocharting_snapshot(
     cdp_urls: list[str] | tuple[str, ...] | None = None,
     timeout: float = 2.5,
@@ -887,7 +901,7 @@ def fetch_gocharting_snapshot(
 
     gc_pages = [
         t for t in targets
-        if t.get("type") == "page" and "gocharting.com" in str(t.get("url") or "") and t.get("webSocketDebuggerUrl")
+        if t.get("type") == "page" and _is_gocharting_url(t.get("url")) and t.get("webSocketDebuggerUrl")
     ]
     if not gc_pages:
         return {
@@ -1007,7 +1021,7 @@ def ensure_gocharting_tabs(
     if targets is None or active_cdp is None:
         return {"ok": False, "error": "Chrome CDP not reachable"}
 
-    gc_pages = [t for t in targets if t.get("type") == "page" and "gocharting.com" in str(t.get("url") or "")]
+    gc_pages = [t for t in targets if t.get("type") == "page" and _is_gocharting_url(t.get("url"))]
     has_fp = any("-QR5t7Dmu" in str(t.get("url") or "") for t in gc_pages)
     other_gc = [t for t in gc_pages if "-QR5t7Dmu" not in str(t.get("url") or "")]
 

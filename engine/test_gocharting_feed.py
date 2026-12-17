@@ -178,6 +178,13 @@ class TestCDPFallback(unittest.TestCase):
         self.assertFalse(snap["htf_15m"]["available"])
         self.assertEqual(snap["footprint"]["status"], "CDP_UNAVAILABLE")
 
+    def test_untrusted_third_party_urls_are_rejected(self):
+        self.assertTrue(gcf._is_gocharting_url("https://gocharting.com/terminal/chart/-QR5t7Dmu"))
+        self.assertTrue(gcf._is_gocharting_url("https://app.gocharting.com/terminal"))
+        self.assertFalse(gcf._is_gocharting_url("https://evil.com/?next=gocharting.com"))
+        self.assertFalse(gcf._is_gocharting_url("https://gocharting.com.evil.com/terminal"))
+        self.assertFalse(gcf._is_gocharting_url("javascript:gocharting.com"))
+
 
 if __name__ == "__main__":
     unittest.main()
