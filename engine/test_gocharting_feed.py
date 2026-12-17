@@ -91,6 +91,24 @@ class TestFootprintParser(unittest.TestCase):
         self.assertEqual(summary["bars"], [])
         self.assertIsNone(summary["last_bar_delta"])
 
+    def test_previous_session_bars_excluded_at_market_open(self):
+        bars = [
+            {"date_str": "2026-12-16T15:28:00+05:30", "open": 25700, "high": 25705, "low": 25690, "close": 25692, "volume": 3000},
+            {"date_str": "2026-12-16T15:29:00+05:30", "open": 25692, "high": 25695, "low": 25680, "close": 25682, "volume": 3000},
+            {"date_str": "2026-12-17T09:15:00+05:30", "open": 25600, "high": 25615, "low": 25598, "close": 25612, "volume": 1200},
+        ]
+        raw_fp = {
+            "2026-12-16T15:28:00+05:30": [[256950, [2, 200], [20, 2800]]],
+            "2026-12-16T15:29:00+05:30": [[256850, [2, 200], [20, 2800]]],
+            "2026-12-17T09:15:00+05:30": [[256100, [10, 1000], [2, 200]]],
+        }
+        out = gcf.analyze_footprint_bars(bars, raw_fp, price_divisor=10.0)
+        self.assertTrue(out["available"])
+        self.assertEqual(len(out["bars"]), 1)
+        self.assertEqual(out["delta_3m"], 800.0)
+        self.assertEqual(out["delta_5m"], 800.0)
+        self.assertEqual(out["window_cum_delta"], 800.0)
+
 
 class TestHTF15mStructure(unittest.TestCase):
     def _make_15m_bars(self, ohlc_list):

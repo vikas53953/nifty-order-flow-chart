@@ -387,10 +387,31 @@ def analyze_footprint_bars(
     div = float(price_divisor) if price_divisor and float(price_divisor) > 0 else 10.0
 
     analyzed: list[dict[str, Any]] = []
+    # Restrict footprint window to the latest trading session's IST date
+    # so previous-session closing bars never pollute market-open delta/CVD.
+    def _session_date(date_str: str) -> str | None:
+        if len(date_str) >= 10 and date_str[4] == "-" and date_str[7] == "-":
+            try:
+                return datetime.datetime.fromisoformat(date_str).astimezone(IST).strftime("%Y-%m-%d")
+            except Exception:
+                return date_str[:10]
+        return None
+
+    latest_session_date = None
+    for b in reversed(bars or []):
+        sd = _session_date(str(b.get("date_str") or ""))
+        if sd:
+            latest_session_date = sd
+            break
+
     cum_delta = 0.0
 
     for bar in bars:
         dstr = str(bar.get("date_str") or "")
+        if latest_session_date is not None:
+            sd = _session_date(dstr)
+            if sd is not None and sd != latest_session_date:
+                continue
         raw_levels = raw_fp_candles.get(dstr)
         fc = full_cluster_summary.get(dstr)
 
